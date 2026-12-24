@@ -161,6 +161,37 @@ class OrionRuntime {
     }
   }
 
+  int? _nativeBridgeSession;
+
+  /// Native close+drain is an explicit second barrier. The real tagged
+  /// compositor preparation must wait for this result. No caller activates
+  /// tagged geometry yet. If a raw local cancel was uncertain, only the
+  /// exact native ACK can resolve that uncertainty.
+  Future<bool> drainNativeSpatial(SpatialInputLease lease) async {
+    bool owns() => !_runtimeDisposed && spatialInputFence.ownsClosed(lease);
+    if (!owns()) return false;
+    try {
+      await drainFlutterSpatial(lease).timeout(const Duration(seconds: 3), onTimeout: () => false);
+      if (!owns()) return false;
+      final session = _nativeBridgeSession ?? await NativeSpatialInputChannel.session();
+      if (session == null || !owns()) return false;
+      _nativeBridgeSession = session;
+      final ack = await NativeSpatialInputChannel.freeze(session, lease.epoch)
+          .timeout(const Duration(seconds: 3), onTimeout: () => null);
+      if (ack == null || !owns()) return false;
+      if (!windows.resolveNativeCancel(lease) || !interaction.resolveNativeCancel(lease)) {
+        return false;
+      }
+      if (!spatialInputFence.hasFlutterDrain(lease) && !await drainFlutterSpatial(lease)) {
+        return false;
+      }
+      return owns() && spatialInputFence.acknowledgeWebDrain(lease) &&
+          spatialInputFence.acknowledgeExternalDrain(lease) && spatialInputFence.drained(lease);
+    } catch (_) {
+      return false;
+    }
+  }
+
   final ValueNotifier<int?> cameraTextureId = ValueNotifier(null);
   final ValueNotifier<int> viewportChanges = ValueNotifier(0);
   final LiveViewportAdmission _viewport = LiveViewportAdmission();

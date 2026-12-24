@@ -22,14 +22,17 @@ class ShizukuModule(
     private val activity: FlutterActivity,
     private val textures: TextureRegistry,
     messenger: BinaryMessenger,
+    private val spatialInput: NativeSpatialInputGate,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
-    private var service: IOrionShell? = null
+    @Volatile private var service: IOrionShell? = null
     private var pendingPermission: MethodChannel.Result? = null
     private val windows = HashMap<String, NativeWindow>()
 
-    private class NativeWindow(val id: String, val producer: TextureRegistry.SurfaceProducer, val displayId: Int, val width: Int, val height: Int)
+    private class NativeWindow(val id: String, val producer: TextureRegistry.SurfaceProducer, val displayId: Int, val width: Int, val height: Int) {
+        @Volatile var live = true
+    }
 
     private val args = Shizuku.UserServiceArgs(ComponentName(activity.packageName, OrionShellService::class.java.name))
         .daemon(false)
@@ -44,6 +47,7 @@ class ShizukuModule(
 
         override fun onServiceDisconnected(name: ComponentName) {
             service = null
+            for (w in windows.values) w.live = false
         }
     }
 
@@ -105,15 +109,30 @@ class ShizukuModule(
                 // The binder arrives on the main thread a moment later.
                 main.postDelayed({ result.success(service != null) }, 1500)
             }
-            "exec" -> io.execute {
+            "exec" -> {
+                // Arbitrary shell input is not an allowed tagged bypass.
+                val permit = spatialInput.legacyPermit()
                 val s = service
-                val out = s?.exec(args["command"] as String) ?: "error: not bound"
-                main.post { result.success(out) }
+                if (permit == null) {
+                    result.error("spatial_input_closed", "shell input unavailable in tagged mode", null)
+                    return
+                }
+                io.execute {
+                    val out = try {
+                        if (s != null && service === s && spatialInput.permits(permit, android.os.SystemClock.elapsedRealtimeNanos())) {
+                            s.exec(args["command"] as String)
+                        } else "error: input owner retired"
+                    } catch (e: Throwable) {
+                        "error: ${e.message ?: "shell command failed"}"
+                    }
+                    main.post { result.success(out) }
+                }
             }
             "createWindow" -> createWindow(args, result)
             "destroyWindow" -> {
                 val id = args["id"] as String
                 windows.remove(id)?.let { w ->
+                    w.live = false
                     io.execute {
                         try {
                             service?.releaseDisplay(w.displayId)
@@ -124,6 +143,14 @@ class ShizukuModule(
                 result.success(null)
             }
             "input" -> {
+                // External shell gestures cannot safely cancel an already
+                // running input process. Tagged external input stays off.
+                val permit = spatialInput.legacyPermit()
+                val s = service
+                if (permit == null) {
+                    result.error("spatial_input_closed", "external tagged input not supported", null)
+                    return
+                }
                 val w = windows[args["id"] as String] ?: run {
                     result.error("unknown_window", "no native window", null); return
                 }
@@ -139,11 +166,30 @@ class ShizukuModule(
                     result.error("bad_kind", kind, null); return
                 }
                 io.execute {
-                    val out = service?.exec(cmd) ?: "error: not bound"
+                    val out = try {
+                        if (s != null && service === s && w.live &&
+                            spatialInput.permits(permit, android.os.SystemClock.elapsedRealtimeNanos())) {
+                            s.exec(cmd)
+                        } else "error: input owner retired"
+                    } catch (e: Throwable) {
+                        "error: ${e.message ?: "external input failed"}"
+                    }
                     main.post { result.success(out) }
                 }
             }
             else -> result.notImplemented()
+        }
+    }
+
+    /** Single executor sentinel: any already-running input must return
+     * before the exact freeze can be acknowledged. No fake cancellation.
+     */
+    fun drainSpatial(key: NativeSpatialInputGate.Freeze, done: (Boolean) -> Unit) {
+        if (!spatialInput.isFrozen(key)) { done(false); return }
+        try {
+            io.execute { main.post { done(spatialInput.ackExternal(key)) } }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            done(false)
         }
     }
 
@@ -191,7 +237,7 @@ class ShizukuModule(
                 val launch = s.exec("am start -W --display $displayId -n $component")
                 check(launchAccepted(launch)) { "Android did not confirm the secondary display launch" }
                 main.post {
-                    windows[id] = w
+                    windows.put(id, w)?.live = false
                     result.success(mapOf("textureId" to producer.id(), "displayId" to displayId, "launch" to launch.trim()))
                 }
             } catch (t: Throwable) {
@@ -208,6 +254,7 @@ class ShizukuModule(
 
     fun dispose() {
         for (w in windows.values) {
+            w.live = false
             try {
                 service?.releaseDisplay(w.displayId)
             } catch (_: Throwable) {}
