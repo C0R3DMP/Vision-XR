@@ -29,7 +29,9 @@ abstract final class TaggedNaturalWire {
     final generation = positive(raw['generation']);
     if (o == null || bridge == null || input == null ||
         input > GeometryTransaction.wireMaxGeneration || generation == null ||
-        generation > GeometryTransaction.wireMaxGeneration) return null;
+        generation > GeometryTransaction.wireMaxGeneration) {
+      return null;
+    }
     return (bridgeSession: bridge, inputEpoch: input,
       tag: (session: o.session, generation: generation, cameraEpoch: o.cameraEpoch,
         cameraRevision: o.cameraRevision, mode: GeometryMode.natural));
@@ -53,7 +55,9 @@ abstract final class TaggedNaturalWire {
     if (r == null || ordinal == null || capture == null || pose == null || presented == null ||
         capture > presented || pose - presented > GeometryTransaction.poseFutureToleranceNs ||
         raw['swapSucceeded'] != true || raw['poseValid'] != true ||
-        raw['cameraVisible'] != true || raw['worldUiVisible'] != true) return null;
+        raw['cameraVisible'] != true || raw['worldUiVisible'] != true) {
+      return null;
+    }
     return (request: r, presentedNs: presented,
       receipt: (tag: r.tag, latchOrdinal: ordinal, captureNs: capture, uiPoseNs: pose,
         swapSucceeded: true, poseValid: true, cameraVisible: true, worldUiVisible: true));
@@ -166,7 +170,9 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
       if (bridge == null || bridge <= 0) return _abort(a);
       final actual = await owner(scene.signature).timeout(const Duration(seconds: 2), onTimeout: () => null);
       if (!_owns(a) || bridgeSession() != bridge || actual == null ||
-          actual.cameraEpoch != scene.cameraEpoch || actual.cameraRevision != scene.cameraRevision) return _abort(a);
+          actual.cameraEpoch != scene.cameraEpoch || actual.cameraRevision != scene.cameraRevision) {
+        return _abort(a);
+      }
       final before = _owner;
       bool bound = true;
       if (before == null || before.session != actual.session) {
@@ -187,7 +193,9 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
       final ack = await prepare(scene.signature,req).timeout(const Duration(milliseconds: 1500), onTimeout: () => false);
       final ackNow = _clock();
       if (!ack || !_owns(a) || bridgeSession() != bridge || ackNow == null ||
-          !transaction.acknowledgePrepared(tag,ackNow)) return _abort(a);
+          !transaction.acknowledgePrepared(tag,ackNow)) {
+        return _abort(a);
+      }
       // Both full-eye scene rows now use the exact same prepared generation.
       _renderTag = tag;
       notifyListeners();
@@ -203,11 +211,15 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
     if (a == null) return;
     if (!_owns(a)) { _abort(a); return; }
     if (!a.rendered || incoming.request != a.request ||
-        _renderTag != incoming.receipt.tag || bridgeSession() != incoming.request.bridgeSession) return;
+        _renderTag != incoming.receipt.tag || bridgeSession() != incoming.request.bridgeSession) {
+      return;
+    }
     final now = _clock();
     if (now == null) { _abort(a); return; }
     if (incoming.presentedNs > now || now-incoming.presentedNs >= GeometryTransaction.watchdogNs ||
-        !transaction.presented(incoming.receipt,now)) return;
+        !transaction.presented(incoming.receipt,now)) {
+      return;
+    }
     presentedScene(incoming.receipt.tag);
     _arm(a);
     notifyListeners();
