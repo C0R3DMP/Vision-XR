@@ -5,8 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
-import '../core/viewport_calibration.dart';
+import '../core/geometry_strip.dart';
 import '../core/settings.dart';
+import '../core/viewport_calibration.dart';
 import '../shell/scene.dart';
 import 'perf_sweep.dart' show PerfOverrides;
 
@@ -501,19 +502,22 @@ class NativeCompositorClient extends ChangeNotifier {
   }
 }
 
-/// The pose strip: four cells of 4 x 4 logical
+/// The pose strip: four legacy cells (six for a tagged geometry) of 4 x 4 logical
 /// px at the bottom left of the shell in the native layout, read back by the
 /// compositor from every Flutter frame: a magic colour, the head rotation
 /// sample's sensor time in microseconds (low 24 bits, next 24 bits) and a
-/// frame number. The colours are exact (opaque, no blending, no gradient).
+/// frame number. Tagged geometry appends a 48-bit generation. The colours
+/// are exact (opaque, no blending, no gradient).
 class PoseStrip extends StatelessWidget {
-  const PoseStrip({super.key, required this.sensorUs, required this.seq});
+  const PoseStrip({super.key, required this.sensorUs, required this.seq, this.geometryGeneration});
 
   final int sensorUs;
   final int seq;
+  // Null until the EGL geometry handoff is integrated.
+  final int? geometryGeneration;
 
   static const double cell = 4;
-  static const int magic = 0x5AC33C;
+  static const int magic = GeometryStrip.magicV1;
 
   /// Top bit of the 24-bit frame sequence confirms that Flutter rendered no
   /// real-camera pixels. Native VR waits for a marked frame after switching
@@ -528,9 +532,16 @@ class PoseStrip extends StatelessWidget {
   static int? decode(List<int> rgb) => rgb.length < 3 || rgb[0] != magic ? null : (rgb[2] << 24) | rgb[1];
 
   @override
-  Widget build(BuildContext context) => IgnorePointer(
-        child: SizedBox(width: cell * 4, height: cell, child: CustomPaint(painter: _StripPainter(codes(sensorUs, seq)))),
-      );
+  Widget build(BuildContext context) {
+    final generation = geometryGeneration;
+    final rgb = generation == null
+        ? codes(sensorUs, seq)
+        : GeometryStrip.encodeV2(sensorUs, seq, generation);
+    return IgnorePointer(
+      child: SizedBox(width: cell * rgb.length, height: cell,
+          child: CustomPaint(painter: _StripPainter(rgb))),
+    );
+  }
 }
 
 class _StripPainter extends CustomPainter {

@@ -1,0 +1,5 @@
+# poseUs sequence generation six exact RGB words (hex)
+1 0 1 a53cc3 000001 000000 000000 000001 000000
+123456789abc 80004d 112233445566 a53cc3 789abc 123456 80004d 445566 112233
+ffffffffffff ffffff ffffffffffff a53cc3 ffffff ffffff ffffff ffffff ffffff
+1000000 7fffff 1000000 a53cc3 000000 000001 7fffff 000000 000001
