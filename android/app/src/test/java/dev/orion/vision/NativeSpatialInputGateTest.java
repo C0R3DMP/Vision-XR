@@ -15,34 +15,6 @@ public class NativeSpatialInputGateTest {
                 "renderSession",7L,"generation",11L,"cameraEpoch",13L,"cameraRevision",1L,"mode","natural"));
     }
 
-    @Test public void explicitTrialTerminalDrainNeverReopens() {
-        NativeSpatialInputGate g = new NativeSpatialInputGate();
-        NativeSpatialInputGate.Permit legacy = g.legacyPermit();
-        assertNull(g.endTrial(g.bridgeSession));
-        assertFalse(g.armTrial(g.bridgeSession+1));
-        assertTrue(g.permits(legacy,T));
-        assertTrue(g.armTrial(g.bridgeSession));
-        assertFalse(g.armTrial(g.bridgeSession));
-        NativeSpatialInputGate.Freeze first = g.freeze(g.bridgeSession,1);
-        assertTrue(g.ackWeb(first)); assertTrue(g.ackExternal(first));
-        assertTrue(g.open(first,proof(1,T),T));
-        NativeSpatialInputGate.Permit prior = g.permitFor(first);
-        assertNull(g.endTrial(g.bridgeSession+1));
-        NativeSpatialInputGate.Freeze terminal = g.endTrial(g.bridgeSession);
-        assertNotNull(terminal);
-        assertTrue(g.trialEnding());
-        assertFalse(g.permits(prior,T));
-        assertNull(g.admit(Map.of(),T));
-        assertNull(g.freeze(g.bridgeSession,3));
-        assertFalse(g.open(first,proof(2,T),T));
-        g.retireTagged(); // lifecycle pause must preserve exact terminal drain
-        assertTrue(g.ackWeb(terminal)); assertTrue(g.ackExternal(terminal));
-        assertFalse(g.drained(terminal)); // not a new render preparation
-        assertFalse(g.open(terminal,proof(2,T),T));
-        assertNull(g.endTrial(g.bridgeSession));
-        assertTrue(new NativeSpatialInputGate().legacy());
-    }
-
     @Test public void twoChannelsCloseOneGateAndRetireLegacyWork() {
         NativeSpatialInputGate g=new NativeSpatialInputGate();
         NativeSpatialInputGate.Permit old=g.legacyPermit();

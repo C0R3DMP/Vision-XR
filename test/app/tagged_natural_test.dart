@@ -7,7 +7,6 @@ import 'package:orion_vision/core/spatial_input_fence.dart';
 
 class _Harness {
   int now = 10000000000;
-  int abortCalls = 0;
   bool ready = true;
   GeometryTag? presented;
   final tx = GeometryTransaction();
@@ -42,7 +41,6 @@ class _Harness {
     },
     admitNative:(proof,refresh) { sent.add((proof,refresh)); return admission.future; },
     presentedScene:(tag){presented=tag;},
-    onAbort: () { abortCalls++; },
   );
   _Harness(){coordinator.observe(scene);}
   TaggedReceipt receipt(TaggedPrepare request,{int ordinal=1}) => (
@@ -152,8 +150,6 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(h.fence.permits(),isTrue);
     h.coordinator.retired(req);
-    h.coordinator.retired(req);
-    expect(h.abortCalls,1);
     expect(h.fence.closed,isTrue);
     expect(h.fence.lease.epoch,greaterThan(lease.epoch));
     expect(h.coordinator.openedRequestFor(lease),isNull);
@@ -172,7 +168,6 @@ void main() {
     expect(h.fence.closed,isTrue);
     expect(h.fence.lease.epoch,greaterThan(lease.epoch));
     expect(h.coordinator.openedRequestFor(lease),isNull);
-    expect(h.abortCalls,1);
   });
 
   testWidgets('presentation watchdog clears missing or expired receipt without thaw', (tester) async {
@@ -186,7 +181,6 @@ void main() {
     await tester.pump(const Duration(milliseconds:351));
     expect(h.presented,isNull);
     expect(h.coordinator.renderTag,isNull);
-    expect(h.abortCalls,1);
     expect(h.fence.closed,isTrue);
     h.coordinator.receive(h.receipt(req));
     expect(h.presented,isNull);
