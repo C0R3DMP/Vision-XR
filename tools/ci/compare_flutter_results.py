@@ -61,8 +61,15 @@ def results(filename):
             is_reported = (generic and bool(blocks)
                            and all(pixel_failure(b) for b in blocks)
                            and not re.search(r"multiple exceptions", console, re.I))
-            assert e["result"] == "failure" and (is_direct or is_reported), (
-                f"Non-golden failure: {identity}: {messages}\n{console[:1600]}")
+            # Flutter's widget binding reports the generic assertion as
+            # either 'failure' or 'error', depending on reporter version.
+            # Only the actual pixel diagnostic from this test qualifies.
+            if e["result"] == "error" and is_reported:
+                is_reported = all("LocalFileComparator.compare" in b for b in blocks)
+            assert ((e["result"] == "failure" and (is_direct or is_reported))
+                    or (e["result"] == "error" and is_reported)), (
+                f"Non-golden failure ({e['result']}, direct={is_direct}, "
+                f"reported={is_reported}): {identity}: {messages}\n{console[:1600]}")
             failed.add(identity)
     assert bool(done[0]["success"]) == (not failed), f"{filename}: inconsistent result"
     return passed, failed
@@ -80,3 +87,4 @@ def compare(base, current):
 
 if __name__ == "__main__":
     compare(*sys.argv[1:])
+
