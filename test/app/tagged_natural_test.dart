@@ -15,6 +15,8 @@ class _Harness {
   Completer<bool>? holdDrain, holdPrepare;
   final log = <String>[];
   TaggedPrepare? latest;
+  Completer<TaggedThaw?> admission = Completer<TaggedThaw?>();
+  final sent = <(TaggedReceipt,bool)>[];
   late final coordinator = TaggedNaturalCoordinator(
     transaction:tx,fence:fence,nowNs:()=>now,bridgeSession:()=>9,
     ready:(_)=>ready,
@@ -37,6 +39,7 @@ class _Harness {
       latest=request;
       return holdPrepare == null || await holdPrepare!.future;
     },
+    admitNative:(proof,refresh) { sent.add((proof,refresh)); return admission.future; },
     presentedScene:(tag){presented=tag;},
   );
   _Harness(){coordinator.observe(scene);}
@@ -45,7 +48,7 @@ class _Harness {
     receipt:(tag:request.tag,latchOrdinal:ordinal,captureNs:now,uiPoseNs:now,
         swapSucceeded:true,poseValid:true,cameraVisible:true,worldUiVisible:true),
   );
-  void dispose(){coordinator.dispose();fence.dispose();}
+  void dispose(){if (!admission.isCompleted) admission.complete(null); coordinator.dispose();fence.dispose();}
 }
 
 void main() {
@@ -92,7 +95,7 @@ void main() {
     h.coordinator.receive(h.receipt((bridgeSession:99,inputEpoch:req.inputEpoch,tag:req.tag)));
     expect(h.presented,isNull);
     h.coordinator.receive(h.receipt(req));
-    expect(h.presented,req.tag);
+    expect(h.presented,isNull);
     expect(h.tx.committed,req.tag);
     expect(h.fence.closed,isTrue); // deliberately no native thaw
     expect(h.fence.permits(),isFalse);
@@ -121,8 +124,50 @@ void main() {
     h.coordinator.receive(h.receipt(old));
     expect(h.presented,isNull);
     h.coordinator.receive(h.receipt(retry));
-    expect(h.presented,retry.tag);
+    expect(h.presented,isNull);
     expect(h.fence.closed,isTrue);
+  });
+
+  test('exact thaw then refresh, native retirement forces a fresh freeze', () async {
+    final h=_Harness(); addTearDown(h.dispose);
+    expect(await h.coordinator.begin(),isTrue);
+    final req=h.latest!;
+    final lease=h.fence.lease;
+    h.coordinator.tagFor(h.scene);
+    h.coordinator.receive(h.receipt(req));
+    expect(h.sent.length,1);
+    expect(h.fence.closed,isTrue);
+    h.admission.complete((request:req, deadlineNs:h.now+300000000));
+    await Future<void>.delayed(Duration.zero);
+    expect(h.fence.permits(),isTrue);
+    expect(h.presented,req.tag);
+    expect(h.coordinator.openedRequestFor(lease),req);
+    h.admission=Completer<TaggedThaw?>();
+    h.now += 20000000;
+    h.coordinator.receive(h.receipt(req,ordinal:2));
+    expect(h.sent.last.$2,isTrue);
+    h.admission.complete((request:req, deadlineNs:h.now+300000000));
+    await Future<void>.delayed(Duration.zero);
+    expect(h.fence.permits(),isTrue);
+    h.coordinator.retired(req);
+    expect(h.fence.closed,isTrue);
+    expect(h.fence.lease.epoch,greaterThan(lease.epoch));
+    expect(h.coordinator.openedRequestFor(lease),isNull);
+  });
+
+  test('mismatched native ACK never opens a closed lease', () async {
+    final h=_Harness(); addTearDown(h.dispose);
+    expect(await h.coordinator.begin(),isTrue);
+    final req=h.latest!;
+    final lease=h.fence.lease;
+    h.coordinator.tagFor(h.scene);
+    h.coordinator.receive(h.receipt(req));
+    h.admission.complete((request:(bridgeSession:99,inputEpoch:req.inputEpoch,tag:req.tag),
+      deadlineNs:h.now+300000000));
+    await Future<void>.delayed(Duration.zero);
+    expect(h.fence.closed,isTrue);
+    expect(h.fence.lease.epoch,greaterThan(lease.epoch));
+    expect(h.coordinator.openedRequestFor(lease),isNull);
   });
 
   testWidgets('presentation watchdog clears missing or expired receipt without thaw', (tester) async {
@@ -131,7 +176,7 @@ void main() {
     final req=h.latest!;
     expect(h.coordinator.tagFor(h.scene),req.tag);
     h.coordinator.receive(h.receipt(req));
-    expect(h.presented,req.tag);
+    expect(h.presented,isNull);
     h.now+=GeometryTransaction.liveNs+1;
     await tester.pump(const Duration(milliseconds:351));
     expect(h.presented,isNull);
@@ -140,5 +185,7 @@ void main() {
     h.coordinator.receive(h.receipt(req));
     expect(h.presented,isNull);
     expect(h.fence.permits(),isFalse);
+    h.admission.complete(null);
+    await tester.pump();
   });
 }

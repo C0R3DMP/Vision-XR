@@ -10,6 +10,7 @@ import 'package:orion_vision/core/hand_replay.dart';
 import 'package:orion_vision/core/hand_tracker.dart';
 import 'package:orion_vision/core/input.dart';
 import 'package:orion_vision/core/spatial_input_fence.dart';
+import 'package:orion_vision/core/platform/channels.dart';
 import 'package:orion_vision/core/viewer.dart';
 import 'package:orion_vision/core/window_manager.dart';
 import 'package:orion_vision/shell/interaction.dart';
@@ -40,6 +41,12 @@ class Gate {
     expect(fence.acknowledgeExternalThaw(lease, tag), isTrue);
     expect(fence.openExact(lease, tag), isTrue);
   }
+  SpatialWire? wire(SpatialInputLease lease) {
+    final tag = sceneTag;
+    if (tag == null || !fence.admits(lease)) return null;
+    return SpatialWire(bridgeSession:9,epoch:lease.epoch,renderSession:tag.session,
+      generation:tag.generation,cameraEpoch:tag.cameraEpoch,cameraRevision:tag.cameraRevision,mode:tag.mode.name);
+  }
   int tick() { now += 1000000; return now ~/ 1000; }
 }
 
@@ -58,7 +65,7 @@ HandState hand(int capture, {required bool pinching, bool armed = true}) => Hand
 void main() {
   testWidgets('held hand cancels; closed or retained old samples cannot click after thaw', (tester) async {
     final g = Gate(), hub = InputHub(), registry = RegionRegistry();
-    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence);
+    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence, spatialWireFor: g.wire);
     final s = scene();
     final synth = PointerSynth(hub: hub, windows: wm, registry: registry, scene: () => s,
       inputFence: g.fence)..start();
@@ -92,7 +99,7 @@ void main() {
 
   testWidgets('assistant delayed tap and drag cancel once and cannot release in new lease', (tester) async {
     final g = Gate(), hub = InputHub(), registry = RegionRegistry();
-    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence);
+    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence, spatialWireFor: g.wire);
     final s = scene();
     final synth = PointerSynth(hub: hub, windows: wm, registry: registry, scene: () => s,
       inputFence: g.fence)..start();
@@ -176,7 +183,7 @@ void main() {
 
   testWidgets('window raw contact drains once, blocked actions never reach web bridge', (tester) async {
     final g = Gate(), hub = InputHub();
-    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence);
+    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence, spatialWireFor: g.wire);
     final s = scene();
     final interaction = WindowInteraction(windows: wm, hub: hub, scene: () => s, inputFence: g.fence);
     final calls = <MethodCall>[];
@@ -215,7 +222,7 @@ void main() {
   });
   testWidgets('concurrent and superseded drains await actual raw cancel completion', (tester) async {
     final g = Gate(), hub = InputHub();
-    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence);
+    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence, spatialWireFor: g.wire);
     final completer = Completer<void>();
     var cancels = 0;
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -255,7 +262,7 @@ void main() {
 
   testWidgets('raw cancel failure cannot become a successful later Dart drain', (tester) async {
     final g = Gate(), hub = InputHub();
-    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence);
+    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence, spatialWireFor: g.wire);
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     const channel = MethodChannel('orion/web');
     messenger.setMockMethodCallHandler(channel, (call) async {
@@ -278,7 +285,7 @@ void main() {
 
   testWidgets('prior tagged raw token cannot release or cancel fresh same-window contact', (tester) async {
     final g = Gate(), hub = InputHub();
-    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence);
+    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence, spatialWireFor: g.wire);
     final actions = <Object?>[];
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     const channel = MethodChannel('orion/web');
@@ -309,9 +316,100 @@ void main() {
     wm.dispose(); hub.dispose(); g.fence.dispose();
   });
 
+  testWidgets('actual web dispatch retains opened lease and window/contact identity; legacy maps unchanged', (tester) async {
+    final g=Gate(), hub=InputHub();
+    final calls=<MethodCall>[];
+    final external=<MethodCall>[];
+    bool rejectNextDown=false;
+    final messenger=TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const web=MethodChannel('orion/web'), shizuku=MethodChannel('orion/shizuku');
+    messenger.setMockMethodCallHandler(web,(call) async {
+      calls.add(call);
+      if (call.method=='create') return {'textureId':9};
+      if (call.method=='mouseWheel') return true;
+      if (rejectNextDown && call.method=='touch' && (call.arguments as Map)['action']=='down') {
+        rejectNextDown=false;
+        throw PlatformException(code:'spatial_input_closed');
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(shizuku,(call) async {
+      external.add(call);
+      if (call.method=='createWindow') return {'textureId':10};
+      return null;
+    });
+    final wm=WindowManagerImpl(input:hub,currentGaze:()=> (0.0,0.0),
+      inputFence:g.fence,spatialWireFor:g.wire);
+    try {
+      await wm.open(const WindowSpec(id:'web',title:'web',kind:WindowKind.web,url:'https://example.com',widthM:.5));
+      expect((await wm.inject('web',TapAction(.1,.2))).ok,isTrue);
+      final legacy=calls.last.arguments as Map;
+      expect(legacy,{'id':'web','x':.1,'y':.2,'holdMs':60});
+      final first=g.fence.beginFreeze()!;
+      g.reopen(first);
+      final created=calls.firstWhere((c)=>c.method=='create').arguments as Map;
+      final generation=created['generation'];
+      expect((await wm.inject('web',TapAction(.2,.3))).ok,isTrue);
+      final tap=calls.last.arguments as Map;
+      expect(tap['generation'],generation);
+      expect(tap['spatial'],g.wire(first)!.envelope);
+      await wm.mouseWheel('web',const Offset(.25,.5),const Offset(0,20));
+      expect(calls.last.method,'mouseWheel');
+      expect((calls.last.arguments as Map)['spatial'],g.wire(first)!.envelope);
+      final token=Object();
+      await wm.contentTouch('web','down',const Offset(.1,.2),ownerLease:first,contactToken:token);
+      final down=calls.last.arguments as Map;
+      final contact=down['contactId'];
+      await wm.contentTouch('web','move',const Offset(.3,.4),ownerLease:first,contactToken:token);
+      final move=calls.last.arguments as Map;
+      expect(move['contactId'],contact);
+      expect(move['spatial'],down['spatial']);
+      final second=g.fence.beginFreeze()!;
+      expect(await wm.drainSpatial(second),isTrue);
+      final cancel=calls.last.arguments as Map;
+      expect(cancel['action'],'cancel');
+      expect(cancel['contactId'],contact);
+      expect(cancel['spatial'],down['spatial']);
+      g.reopen(second);
+      final next=Object();
+      await wm.contentTouch('web','down',const Offset(.2,.3),ownerLease:second,contactToken:next);
+      final newDown=calls.last.arguments as Map;
+      expect(newDown['contactId'],greaterThan(contact as int));
+      final count=calls.length;
+      await wm.contentTouch('web','cancel',const Offset(.1,.2),ownerLease:first,contactToken:token);
+      expect(calls.length,count);
+      await wm.contentTouch('web','up',const Offset(.2,.3),ownerLease:second,contactToken:next);
+      expect((calls.last.arguments as Map)['contactId'],newDown['contactId']);
+      await wm.open(const WindowSpec(id:'external',title:'External',kind:WindowKind.native));
+      expect((await wm.inject('external',TapAction(.2,.3))).ok,isFalse);
+      await wm.contentTouch('external','down',const Offset(.2,.3),ownerLease:second,contactToken:Object());
+      expect(external.where((c)=>c.method=='input'),isEmpty);
+      // A lost/rejected actual DOWN stays uncertain, closes this exact
+      // lease and keeps its original wire for the subsequent native drain.
+      rejectNextDown=true;
+      await wm.contentTouch('web','down',const Offset(.2,.3),ownerLease:second,contactToken:Object());
+      final rejected=calls.last.arguments as Map;
+      expect(g.fence.closed,isTrue);
+      final closing=g.fence.lease;
+      expect(closing.epoch,greaterThan(second.epoch));
+      expect(await wm.drainSpatial(closing),isFalse);
+      final lostCancel=calls.last.arguments as Map;
+      expect(lostCancel['action'],'cancel');
+      expect(lostCancel['contactId'],rejected['contactId']);
+      expect(lostCancel['spatial'],rejected['spatial']);
+      expect(wm.resolveNativeCancel(closing),isTrue);
+    } finally {
+      wm.dispose();
+      hub.dispose();
+      g.fence.dispose();
+      messenger.setMockMethodCallHandler(web,null);
+      messenger.setMockMethodCallHandler(shizuku,null);
+    }
+  });
+
   testWidgets('legacy cancel pending before freeze is included in tagged drain', (tester) async {
     final g = Gate(), hub = InputHub();
-    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence);
+    final wm = WindowManagerImpl(input: hub, currentGaze: () => (0, 0), inputFence: g.fence, spatialWireFor: g.wire);
     final hold = Completer<void>();
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     const channel = MethodChannel('orion/web');

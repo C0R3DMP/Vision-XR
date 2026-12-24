@@ -37,6 +37,7 @@ final class SpatialInputFence extends ChangeNotifier {
   Timer? _watchdog;
   int _lastNow = 0;
   int _openedAtNs = 0;
+  int? _nativeDeadlineNs;
 
   bool get legacy => _legacy;
   bool get closed => !_open || _disposed;
@@ -45,23 +46,28 @@ final class SpatialInputFence extends ChangeNotifier {
 
   /// Close synchronously, then ask participants to cancel and drain. The
   /// coordinator must await those barriers before preparing geometry.
-  SpatialInputLease? beginFreeze() {
+  SpatialInputLease? beginFreeze({bool deferNotify = false}) {
+    void notify() {
+      if (deferNotify) { scheduleMicrotask(() { if (!_disposed) notifyListeners(); }); }
+      else { notifyListeners(); }
+    }
     if (_disposed) return null;
     _legacy = false;
     _open = false;
     _tag = null;
+    _nativeDeadlineNs = null;
     _flutterDrained = _webDrained = _externalDrained = false;
     _webThawed = _externalThawed = false;
     _watchdog?.cancel();
     _watchdog = null;
     if (_lease.epoch == _maxEpoch) {
       _exhausted = true;
-      notifyListeners();
+      notify();
       return null;
     }
     final issued = SpatialInputLease._(_lease.epoch + 1);
     _lease = issued;
-    notifyListeners();
+    notify();
     return identical(issued, _lease) ? issued : null;
   }
 
@@ -100,6 +106,15 @@ final class SpatialInputFence extends ChangeNotifier {
     if (_tag != null && _tag != tag) return false;
     _tag = tag;
     return _externalThawed = true;
+  }
+
+  bool setNativeDeadline(SpatialInputLease lease, GeometryTag tag, int end) {
+    final now = nowNs();
+    if (_disposed || !identical(lease,_lease) || now == null || end <= now ||
+        sceneTag() != tag || transaction.committed != tag) { return false; }
+    _nativeDeadlineNs = end;
+    if (_open) _armWatchdog();
+    return identical(lease,_lease);
   }
 
   bool openExact(SpatialInputLease lease, GeometryTag tag) {
@@ -153,7 +168,8 @@ final class SpatialInputFence extends ChangeNotifier {
       return false;
     }
     _lastNow = now;
-    final valid = sceneTag() == tag && transaction.permitsInput(tag, now);
+    final cap = _nativeDeadlineNs;
+    final valid = (cap == null || now < cap) && sceneTag() == tag && transaction.permitsInput(tag, now);
     if (!valid && !_open && (_webThawed || _externalThawed)) beginFreeze();
     return valid;
   }
@@ -162,7 +178,9 @@ final class SpatialInputFence extends ChangeNotifier {
     _watchdog?.cancel();
     final tag = _tag;
     if (!_open || tag == null) return;
-    final end = transaction.inputDeadlineNs(tag);
+    final localEnd = transaction.inputDeadlineNs(tag);
+    final cap = _nativeDeadlineNs;
+    final end = localEnd == null || cap == null || localEnd < cap ? localEnd : cap;
     final now = nowNs();
     if (now == null || end == null || now <= 0 || now < _lastNow || now >= end) {
       beginFreeze();

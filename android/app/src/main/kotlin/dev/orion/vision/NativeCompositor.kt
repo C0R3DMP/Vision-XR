@@ -31,6 +31,8 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import java.util.function.BooleanSupplier
 
 /**
  * The native passthrough compositor. It owns
@@ -73,8 +75,51 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     // only emitted for an exact, successful tagged Natural EGL presentation.
     var onTaggedNaturalPresented: ((Map<String, Any>) -> Unit)? = null
     private val taggedPresentation = TaggedNaturalPresentation()
-    private class TaggedInputOwner(val key: NativeSpatialInputGate.Freeze, val drained: () -> Boolean)
-    @Volatile private var taggedInputOwner: TaggedInputOwner? = null
+    internal var onTaggedNaturalRetired: ((Map<String, Any>, NativeSpatialInputGate.Permit?) -> Unit)? = null
+    private class TaggedInputOwner(val gate: NativeSpatialInputGate,
+        val key: NativeSpatialInputGate.Freeze, val tag: GeometryPresentationGate.Tag,
+        val owner: TaggedNaturalPresentation.Owner, val gyroEpoch: Long, val bridgeValid: () -> Boolean)
+    private val taggedInputRef = AtomicReference<TaggedInputOwner?>()
+    @Volatile private var taggedDispatchGate: NativeSpatialInputGate? = null
+    private val taggedInputOwner: TaggedInputOwner? get() = taggedInputRef.get()
+
+    // This immutable-owner predicate runs under the native admission monitor.
+    // Never call the presentation adapter or gate from it; only inspect live
+    // volatile identities and independently synchronized camera/gyro history.
+    private fun liveTaggedOwner(input: TaggedInputOwner): Boolean {
+        val o = input.owner
+        return taggedInputOwner === input && input.bridgeValid() && state == State.ON &&
+            renderSessions.isCurrent(o.session) && foreground.permits(o.session.lifecycle) &&
+            gl === o.session.owner && ui === o.session.source && p === o.params &&
+            cam === o.cameraSource && (nextCam == null || nextCam === o.cameraSource) &&
+            cameraProjection === o.camera && o.camera.isCurrentBasis(o.basis) &&
+            GyroHistory.epoch() == input.gyroEpoch && debugCam == null && rec == null
+    }
+
+    private fun ownsTaggedRender(input: TaggedInputOwner?, now: Long): Boolean =
+        input != null && taggedInputOwner === input && input.gate.ownsRender(input.key,input.tag,now)
+
+    // Can run on GL, camera, or main. Close admission before posting WebView
+    // cancellation. An old callback cannot retire a superseding key.
+    private fun retireTaggedInput(input: TaggedInputOwner?, reason: String) {
+        if (input == null || !taggedInputRef.compareAndSet(input,null)) return
+        val permit = input.gate.retireExact(input.key)
+        taggedPresentation.invalidateExact(input.owner,input.tag)
+        main.post {
+            onTaggedNaturalRetired?.invoke(mapOf(
+                "bridgeSession" to input.key.session, "inputEpoch" to input.key.epoch,
+                "session" to input.tag.session, "generation" to input.tag.generation,
+                "cameraEpoch" to input.tag.epoch, "cameraRevision" to input.tag.revision,
+                "mode" to "natural", "reason" to reason,
+            ),permit)
+        }
+    }
+
+    internal fun taggedPermitExpired(permit: NativeSpatialInputGate.Permit) {
+        val current = taggedInputOwner ?: return
+        if (current.key === permit.freeze && current.gate.isRetiredPermit(permit))
+            retireTaggedInput(current,"native input deadline or owner expired")
+    }
 
 
     /** The passthrough's window provider is handed to ARCore while on. */
@@ -549,6 +594,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         r.fboTex = fboTex
         val hz = 1e9 / periodNs
         r.baseFps = minOf(hz, (snapshot["fps"] as? Double)?.takeIf { it > 1 } ?: hz)
+        retireTaggedInput(taggedInputOwner,"recording began")
         rec = r
         return null
     }
@@ -1067,6 +1113,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             override fun surfaceCreated(holder: SurfaceHolder) {
                 val s = holder.surface
                 val request = renderSessions.reserve(h) ?: return
+                taggedInputOwner?.takeIf { it.owner.session.owner === h }?.let { retireTaggedInput(it,"surface replaced") }
                 h.post {
                     if (foreground.permits(surfaceTicket) && gl === h && renderSessions.isRequest(request)) {
                         attachWindow(s, h, surfaceTicket, request)
@@ -1077,6 +1124,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                 val s = holder.surface
                 val request = renderSessions.reserve(h) ?: return
+                taggedInputOwner?.takeIf { it.owner.session.owner === h }?.let { retireTaggedInput(it,"surface replaced") }
                 h.post {
                     if (foreground.permits(surfaceTicket) && gl === h && renderSessions.isRequest(request)) {
                         attachWindow(s, h, surfaceTicket, request)
@@ -1086,6 +1134,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 val request = renderSessions.reserve(h)
+                if (request != null) taggedInputOwner?.takeIf { it.owner.session.owner === h }?.let { retireTaggedInput(it,"surface destroyed") }
                 // leave() may already have retired this owner. Still fence
                 // its GL queue before SurfaceHolder destroys the surface.
                 val l = CountDownLatch(1)
@@ -1196,10 +1245,10 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     }
 
     internal fun prepareTaggedNatural(sessionId: Long, generation: Long, cameraEpoch: Long,
-        revision: Long, key: NativeSpatialInputGate.Freeze, drained: () -> Boolean, done: (Boolean) -> Unit) {
-        val input = TaggedInputOwner(key,drained)
+        revision: Long, gate: NativeSpatialInputGate, key: NativeSpatialInputGate.Freeze,
+        bridgeValid: () -> Boolean, done: (Boolean) -> Unit) {
         val h = gl ?: run { done(false); return }
-        if (!drained()) { done(false); return }
+        if (!gate.drained(key)) { done(false); return }
         val finished = AtomicBoolean()
         val deadline = SystemClock.elapsedRealtimeNanos() + GeometryPresentationGate.STARTUP_NS
         val timeout = Runnable { if (finished.compareAndSet(false,true)) done(false) }
@@ -1215,18 +1264,27 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             val owner = if (s != null && params != null) observedNatural(s,params,source,frames,stamp,now) else null
             val request = GeometryPresentationGate.Tag(sessionId,generation,cameraEpoch,revision,
                 GeometryPresentationGate.Mode.NATURAL)
-            val prepared = !finished.get() && now < deadline && owner != null && stamp != null && drained() &&
-                taggedPresentation.prepare(owner,stamp,request,ui?.latched ?: 0L,now)
-            if (prepared) taggedInputOwner = input
+            var input: TaggedInputOwner? = null
+            if (!finished.get() && now < deadline && owner != null && stamp != null && gate.drained(key) &&
+                taggedPresentation.prepare(owner,stamp,request,ui?.latched ?: 0L,now,key)) {
+                val previous = taggedInputOwner
+                if (previous != null) retireTaggedInput(previous,"superseded prepare")
+                val candidate = TaggedInputOwner(gate,key,request,owner,GyroHistory.epoch(),bridgeValid)
+                taggedDispatchGate = gate
+                taggedInputRef.set(candidate)
+                if (gate.bindRenderValidity(key, BooleanSupplier { liveTaggedOwner(candidate) })) input = candidate
+                else retireTaggedInput(candidate,"render owner binding failed")
+            }
+            val accepted = input
             main.post {
                 val admitted = finished.compareAndSet(false,true)
                 if (admitted) main.removeCallbacks(timeout)
                 val nowMain = SystemClock.elapsedRealtimeNanos()
-                val valid = admitted && nowMain < deadline && prepared && owner != null && stamp != null &&
-                    taggedInputOwner === input && drained() && taggedOwnerStillCurrent(owner,stamp,nowMain) &&
-                    taggedPresentation.arm(owner,request,stamp,nowMain)
-                // Superseded/late acknowledgement must not affect a newer prepare.
-                if (!valid && prepared && owner != null) taggedPresentation.invalidateExact(owner,request)
+                val valid = admitted && nowMain < deadline && accepted != null && stamp != null &&
+                    taggedInputOwner === accepted && gate.drained(key) &&
+                    taggedOwnerStillCurrent(accepted.owner,stamp,nowMain) &&
+                    taggedPresentation.arm(accepted.owner,request,stamp,nowMain)
+                if (!valid && accepted != null) retireTaggedInput(accepted,"prepare acknowledgement lost")
                 if (admitted) done(valid)
             }
         }) {
@@ -1235,12 +1293,75 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         }
     }
 
+    /** The channel provides only identity. All proof values are taken from
+     * the bounded native actual-swap broker on its GL owner thread. */
+    internal fun settleTaggedNatural(gate: NativeSpatialInputGate, bridge: Long, inputEpoch: Long,
+        session: Long, generation: Long, cameraEpoch: Long, revision: Long,
+        ordinal: Long, captureNs: Long, poseNs: Long, presentedNs: Long, refreshOnly: Boolean,
+        done: (Map<String, Any>?, NativeSpatialInputGate.Permit?) -> Unit) {
+        val tag = GeometryPresentationGate.Tag(session,generation,cameraEpoch,revision,GeometryPresentationGate.Mode.NATURAL)
+        val h = gl ?: run { done(null,null); return }
+        val exact = taggedInputOwner
+        if (exact == null || exact.gate !== gate || exact.key.session != bridge ||
+            exact.key.epoch != inputEpoch || !exact.tag.same(tag) ||
+            (refreshOnly && gate.permitFor(exact.key) == null)) { done(null,null); return }
+        val finished = AtomicBoolean()
+        val timeout = Runnable {
+            if (finished.compareAndSet(false,true)) {
+                retireTaggedInput(exact,"thaw or refresh acknowledgement timed out")
+                done(null,null)
+            }
+        }
+        main.postDelayed(timeout,500L)
+        if (!h.post glSettle@{
+            if (finished.get()) return@glSettle
+            val now = SystemClock.elapsedRealtimeNanos()
+            val s = renderSessions.current()
+            val params = p
+            val c = cam
+            val frames = cameraProjection
+            val stamp = latchedCameraStamp.current(frames,c)
+            val actual = if (s != null && params != null) observedNatural(s,params,c,frames,stamp,now) else null
+            val ack = if (actual != null && stamp != null && ownsTaggedRender(exact,now) && liveTaggedOwner(exact) &&
+                (!refreshOnly || gate.permitFor(exact.key) != null))
+                taggedPresentation.openOrRefresh(gate,exact.key,actual,tag,ordinal,captureNs,poseNs,presentedNs,now) else null
+            main.post {
+                val admitted = finished.compareAndSet(false,true)
+                if (admitted) main.removeCallbacks(timeout)
+                val valid = admitted && ack != null && liveTaggedOwner(exact) &&
+                    gate.isCurrentAck(ack,SystemClock.elapsedRealtimeNanos())
+                // A newer same-key proof may supersede this response. Reject
+                // its old echo without retiring the newer still-live owner.
+                if (!valid && ack != null && (!admitted || !liveTaggedOwner(exact) ||
+                        !gate.permits(ack.permit,SystemClock.elapsedRealtimeNanos())))
+                    retireTaggedInput(exact,"native acknowledgement no longer current")
+                if (admitted) {
+                    if (valid && ack != null) {
+                        val proof = ack.proof
+                        done(mapOf(
+                            "phase" to if (refreshOnly) "refreshed" else "thawed", "bridgeSession" to exact.key.session,
+                            "inputEpoch" to exact.key.epoch, "session" to proof.renderSession,
+                            "generation" to proof.generation, "cameraEpoch" to proof.cameraEpoch,
+                            "cameraRevision" to proof.revision, "mode" to proof.mode,
+                            "latchOrdinal" to proof.ordinal, "captureNs" to proof.captureNs,
+                            "uiPoseNs" to proof.uiPoseNs, "presentedNs" to proof.presentedNs,
+                            "deadlineNs" to ack.deadlineNs, "webAdmitted" to true,
+                            "externalDrained" to true, "externalEnabled" to false,
+                        ),ack.permit)
+                    } else done(null,null)
+                }
+            }
+        }) {
+            main.removeCallbacks(timeout)
+            if (finished.compareAndSet(false,true)) done(null,null)
+        }
+    }
+
     /** New parameters (the viewer, the scene): applied on the next frame. */
     fun update(params: Params) {
-        taggedInputOwner = null
-        taggedPresentation.invalidate()
         val before = p
         p = params
+        retireTaggedInput(taggedInputOwner,"render parameters changed")
         if (foreground.visible() && state == State.ON && before != null && before.nativeCamera != params.nativeCamera) {
             cameraHook?.invoke(if (params.nativeCamera) ::cameraSurface else null)
         }
@@ -1248,8 +1369,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
 
     /** Back to Flutter drawing everything itself. */
     fun leave(reason: String, keepWanted: Boolean = false) {
-        taggedInputOwner = null
-        taggedPresentation.invalidate()
+        retireTaggedInput(taggedInputOwner,"renderer left")
         if (!keepWanted) wanted = false
         cancelQueuedStart()
         debugFail = null
@@ -1297,6 +1417,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     }
 
     fun onActivityPause() {
+        retireTaggedInput(taggedInputOwner,"activity paused")
         foreground.change(false)
         cancelQueuedStart()
         if (state != State.OFF) leave("activity paused", keepWanted = true)
@@ -1317,6 +1438,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val cur = nextCam ?: cam
         if (cur != null && cur.width == w && cur.height == h) return cur.surface
         val s = HwImageSource.create(w, h) ?: return null
+        retireTaggedInput(taggedInputOwner,"camera source changed")
         nextCam = s
         return s.surface
     }
@@ -1561,6 +1683,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     private fun autoOff(reason: String, request: RenderSurfaceSessions.Request) {
         if (!running && state != State.ON) return
         if (!renderSessions.isRequest(request)) return
+        taggedInputOwner?.takeIf { it.owner.session.request === request }?.let { retireTaggedInput(it,reason) }
         val ticket = foreground.ticket()
         val owner = gl ?: return
         stopLoop()
@@ -1597,6 +1720,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         if (!ownsRenderSession(session)) return
         val params = p ?: return
         if (window == EGL14.EGL_NO_SURFACE) return
+        val frameInput = taggedInputOwner
         val t0 = System.nanoTime()
         val realtimeOffset = SystemClock.elapsedRealtimeNanos() - t0
         if (lastFrameNs != 0L && frameTimeNanos - lastFrameNs > periodNs * 3 / 2) misses++
@@ -1607,6 +1731,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         }
         // A new passthrough window from ARCore's thread.
         nextCam?.let { n ->
+            if (frameInput != null && n !== frameInput.owner.cameraSource) retireTaggedInput(frameInput,"camera surface replaced")
             retiredCam?.release()
             retiredCam = cam
             cam = n
@@ -1698,6 +1823,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val poseNowMs = SystemClock.elapsedRealtime()
         val currentPose = GyroHistory.currentPose(nowNs, params.predictNs, mNow)
         if (currentPose == null) {
+            retireTaggedInput(frameInput,"sensor pose unavailable")
             if (state == State.ON && uiPoseWatchdog.expired(poseNowMs, false)) {
                 autoOff("no valid sensor pose for 3 s", session.request)
             }
@@ -1733,7 +1859,10 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             exactCameraPose = taggedMode && capture == camNs && capturedStamp?.captureNs == capture &&
                 GyroHistory.matrixAtCapture(capture, mT) == currentPose.epoch
             if ((!exactCameraPose && !GyroHistory.matrixAt(capture, mT)) ||
-                GyroHistory.epoch() != currentPose.epoch) return
+                GyroHistory.epoch() != currentPose.epoch) {
+                retireTaggedInput(frameInput,"camera pose unavailable")
+                return
+            }
             PoseMath.headFromSensor(mT, displayRotation, params.rollSign, hT)
             PoseMath.source(hT, hNow, sCam)
             camWarpMs.add((newest - capture) / 1e6)
@@ -1744,15 +1873,21 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         // Keep latching the real camera for tracking/calibration in VR, but
         // never sample its colors (including the hands' real pixels).
         val cameraVisible = params.environmentMode.showsCamera && hasCam
-        val taggedInput = taggedInputOwner
-        val taggedDrain = taggedInput?.drained
-        val taggedOwner = if (taggedMode && taggedDrain?.invoke() == true)
+        val taggedInput = frameInput
+        val taggedOwner = if (taggedMode && ownsTaggedRender(taggedInput,nowNs))
             observedNatural(session,params,c,owner,capturedStamp,nowNs) else null
         val taggedDraw = if (taggedMode && taggedOwner != null && capturedStamp != null && u != null)
             taggedPresentation.authorize(taggedOwner,capturedStamp,uiGeometryGeneration,u.latched,uiPoseNs,
                 poseValid && exactCameraPose,cameraVisible,uiTagged && uiSeq in 0L..0x7fffffL,nowNs)
             else null
-        if (taggedMode && taggedOwner == null) taggedPresentation.invalidate()
+        if (taggedMode && taggedOwner == null) retireTaggedInput(taggedInput,"tagged render owner invalid")
+        if (taggedMode && taggedDraw == null) {
+            // An ineligible actual upcoming swap retires the previous proof.
+            // While still FROZEN, keep waiting for the first matching V2.
+            taggedPresentation.invalidateProofs()
+            if (taggedInput != null && taggedInput.gate.permitFor(taggedInput.key) != null)
+                retireTaggedInput(taggedInput,"ineligible tagged frame")
+        }
         val uiVisible = if (taggedMode) taggedDraw != null else
             u != null && u.latched > 0 && uiLegacyVisible && !uiTagged && uiGeometryGeneration == 0L && params.environmentMode.allowsUi(uiSeq)
         selectEnvironment(params.environmentMode)
@@ -1806,29 +1941,37 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         }
         if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch) {
             endGpuTimer(q, mask)
+            retireTaggedInput(taggedInput,"render or sensor owner changed")
             return
         }
         drawEyes(params, cameraVisible, uiVisible, mask && maskProgram > 0, handsOn)
         endGpuTimer(q, mask)
         // Main can retire a session while the GPU commands are being built.
         if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch ||
-            (frameProjection != null && (cameraProjection !== owner || owner?.isCurrent(capturedStamp) != true))) return
+            (frameProjection != null && (cameraProjection !== owner || owner?.isCurrent(capturedStamp) != true))) {
+            retireTaggedInput(taggedInput,"render or camera owner changed")
+            return
+        }
         // A tagged ticket must describe exactly the draw that just ran.
         // The current native input drain and session are checked before swap.
         if (taggedDraw != null) {
             val exactNow = SystemClock.elapsedRealtimeNanos()
             val actual = observedNatural(session,params,c,owner,capturedStamp,exactNow)
-            if (taggedDrain?.invoke() != true || taggedInputOwner !== taggedInput ||
+            if (!ownsTaggedRender(taggedInput,exactNow) ||
                 actual == null || capturedStamp == null ||
                 !taggedPresentation.canSwap(taggedDraw,actual,capturedStamp,exactNow) ||
                 GLES30.glGetError() != GLES30.GL_NO_ERROR) {
-                taggedPresentation.invalidate()
+                retireTaggedInput(taggedInput,"tagged draw failed pre-swap checks")
                 return
             }
         }
+        // A synchronous event admitted before retirement may finish on the
+        // main thread; do not replace the last displayed tagged scene with an
+        // ineligible one until that exact native call has returned.
+        if (taggedMode && taggedDraw == null && taggedDispatchGate?.dispatchIdle() == false) return
         val s0 = System.nanoTime()
         if (fail == "egl" || !EGL14.eglSwapBuffers(display, window)) {
-            if (taggedMode) taggedPresentation.invalidate()
+            if (taggedMode) retireTaggedInput(taggedInput,"tagged EGL swap failed")
             autoOff("eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}", session.request)
             return
         }
@@ -1836,15 +1979,20 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         swapMs.add((t1 - s0) / 1e6)
         composeMs.add((s0 - t0) / 1e6)
         swaps++
-        if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch) return
+        if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch) {
+            retireTaggedInput(taggedInput,"render owner changed after swap")
+            return
+        }
         if (taggedDraw != null && capturedStamp != null) {
             val presentedNs = SystemClock.elapsedRealtimeNanos()
             val actual = observedNatural(session,params,c,owner,capturedStamp,presentedNs)
-            if (actual != null && taggedInput != null && taggedDrain?.invoke() == true && taggedInputOwner === taggedInput) {
+            if (actual != null && taggedInput != null && ownsTaggedRender(taggedInput,presentedNs) &&
+                taggedPresentation.canSwap(taggedDraw,actual,capturedStamp,presentedNs)) {
                 val receipt = taggedPresentation.complete(taggedDraw,actual,capturedStamp,true,presentedNs)
+                if (receipt == null && !taggedDraw.repeat) retireTaggedInput(taggedInput,"tagged receipt lost after EGL")
                 if (receipt != null) main.post {
                     val now = SystemClock.elapsedRealtimeNanos()
-                    if (taggedInputOwner === taggedInput && taggedDrain?.invoke() == true &&
+                    if (ownsTaggedRender(taggedInput,now) &&
                         GyroHistory.epoch() == currentPose.epoch && taggedOwnerStillCurrent(actual,capturedStamp,now) &&
                         taggedPresentation.receiptCurrent(receipt,actual,now)) {
                         val tag = receipt.draw.tag
@@ -1858,7 +2006,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                         ))
                     }
                 }
-            } else taggedPresentation.invalidate()
+            } else retireTaggedInput(taggedInput,"tagged presentation owner changed")
         }
         val retiring = params.retiringProjectionEpoch
         if (retiring > 0 && request == 0L && params.requestedProjectionEpoch == 0L &&
@@ -2190,6 +2338,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     val debugCameraOn: Boolean get() = debugCam != null
 
     fun debugCamera(path: String?): String {
+        retireTaggedInput(taggedInputOwner,"debug camera changed")
         debugThread?.quitSafely()
         debugThread = null
         val old = debugCam

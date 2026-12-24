@@ -124,4 +124,173 @@ public class NativeSpatialInputGateTest {
         g.dispose();
         assertNull(g.freeze(g.bridgeSession,2));
     }
+    @Test public void exactRenderLeaseContinuesAcrossOpenAndRefresh() {
+        NativeSpatialInputGate g = new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze key = g.freeze(g.bridgeSession,1);
+        GeometryPresentationGate.Tag natural = new GeometryPresentationGate.Tag(7,11,13,1,
+                GeometryPresentationGate.Mode.NATURAL);
+        GeometryPresentationGate.Tag wrong = new GeometryPresentationGate.Tag(7,12,13,1,
+                GeometryPresentationGate.Mode.NATURAL);
+        assertFalse(g.ownsRender(key,natural,T));
+        g.ackWeb(key); g.ackExternal(key);
+        assertTrue(g.ownsRender(key,natural,T));
+        NativeSpatialInputGate.OpenAck first = g.openOrRefresh(key,proof(1,T),T);
+        assertNotNull(first);
+        assertFalse(g.drained(key)); // prepare may not accept an opened key
+        assertTrue(g.ownsRender(key,natural,T));
+        assertFalse(g.ownsRender(key,wrong,T));
+        assertSame(first.permit,g.permitFor(key));
+        NativeSpatialInputGate.OpenAck duplicate = g.openOrRefresh(key,proof(1,T),T+1);
+        assertNotNull(duplicate);
+        assertSame(first.permit,duplicate.permit);
+        assertEquals(first.deadlineNs,duplicate.deadlineNs);
+        NativeSpatialInputGate.OpenAck newer = g.openOrRefresh(key,proof(2,T+100),T+100);
+        assertNotNull(newer);
+        assertSame(first.permit,newer.permit);
+        assertTrue(newer.deadlineNs > first.deadlineNs);
+        assertNull(g.openOrRefresh(key,proof(1,T),T+101));
+        assertFalse(g.isCurrentAck(first,T+101));
+        assertTrue(g.isCurrentAck(newer,T+102));
+        assertFalse(g.ownsRender(key,natural,newer.deadlineNs));
+        assertTrue(g.isRetiredPermit(first.permit));
+        assertNull(g.openOrRefresh(key,proof(3,newer.deadlineNs),newer.deadlineNs));
+    }
+
+    @Test public void retiredKeyCannotCancelSupersedingPermit() {
+        NativeSpatialInputGate g = new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze key = g.freeze(g.bridgeSession,1);
+        g.ackWeb(key); g.ackExternal(key);
+        NativeSpatialInputGate.OpenAck first = g.openOrRefresh(key,proof(1,T),T);
+        assertNotNull(first);
+        assertSame(first.permit,g.retireExact(key));
+        assertTrue(g.isRetiredPermit(first.permit));
+        NativeSpatialInputGate.Freeze next = g.freeze(g.bridgeSession,2);
+        g.ackWeb(next); g.ackExternal(next);
+        NativeSpatialInputGate.OpenAck second = g.openOrRefresh(next,proof(2,T+1),T+1);
+        assertNotNull(second);
+        assertNull(g.retireExact(key));
+        assertFalse(g.isRetiredPermit(first.permit));
+        assertTrue(g.permits(second.permit,T+2));
+    }
+    @Test public void exactOwnerPredicateRetiresWithoutWaitingForAnotherRender() {
+        java.util.concurrent.atomic.AtomicBoolean valid = new java.util.concurrent.atomic.AtomicBoolean(true);
+        NativeSpatialInputGate g = new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze key = g.freeze(g.bridgeSession,1);
+        g.ackWeb(key); g.ackExternal(key);
+        assertTrue(g.bindRenderValidity(key,valid::get));
+        assertFalse(g.bindRenderValidity(key,() -> true));
+        NativeSpatialInputGate.OpenAck opened = g.openOrRefresh(key,proof(1,T),T);
+        assertNotNull(opened);
+        valid.set(false);
+        assertFalse(g.permits(opened.permit,T+1));
+        assertTrue(g.isRetiredPermit(opened.permit));
+        assertTrue(g.expireIfOwner(opened.permit,T+2));
+        assertNull(g.openOrRefresh(key,proof(2,T+2),T+2));
+        NativeSpatialInputGate.Freeze next = g.freeze(g.bridgeSession,2);
+        g.ackWeb(next); g.ackExternal(next);
+        assertFalse(g.bindRenderValidity(key,() -> true));
+        assertTrue(g.bindRenderValidity(next,() -> true));
+        NativeSpatialInputGate.OpenAck replacement = g.openOrRefresh(next,proof(2,T+3),T+3);
+        assertNotNull(replacement);
+        assertFalse(g.expireIfOwner(opened.permit,T+4));
+        assertTrue(g.permits(replacement.permit,T+4));
+    }
+
+    @Test public void lostOwnerDuringFrozenPrepareRejectsOpenAndOwnerExceptionsFailClosed() {
+        NativeSpatialInputGate g = new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze key = g.freeze(g.bridgeSession,1);
+        g.ackWeb(key); g.ackExternal(key);
+        java.util.concurrent.atomic.AtomicBoolean valid = new java.util.concurrent.atomic.AtomicBoolean(true);
+        assertTrue(g.bindRenderValidity(key,valid::get));
+        valid.set(false);
+        assertFalse(g.drained(key));
+        assertNull(g.openOrRefresh(key,proof(1,T),T));
+        NativeSpatialInputGate.Freeze next = g.freeze(g.bridgeSession,2);
+        g.ackWeb(next); g.ackExternal(next);
+        assertFalse(g.bindRenderValidity(next,() -> { throw new IllegalStateException("lost"); }));
+        assertNull(g.openOrRefresh(next,proof(2,T),T));
+    }
+
+    @Test public void authoritativeClockIgnoresReorderedCallerSamples() {
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(T);
+        NativeSpatialInputGate g = new NativeSpatialInputGate(clock::get);
+        NativeSpatialInputGate.Freeze key = g.freeze(g.bridgeSession,1);
+        g.ackWeb(key); g.ackExternal(key);
+        NativeSpatialInputGate.OpenAck ack = g.openOrRefresh(key,proof(1,T),T);
+        assertNotNull(ack);
+        clock.set(T+100L);
+        assertTrue(g.permits(ack.permit,T+100L));
+        assertTrue(g.permits(ack.permit,T)); // older caller timestamp
+        clock.set(ack.deadlineNs);
+        assertTrue(g.expireIfOwner(ack.permit,T));
+    }
+    @Test public void legacyAdmissionBeforeFreezeMustFinishBeforeWebAcknowledgement() {
+        NativeSpatialInputGate g = new NativeSpatialInputGate();
+        NativeSpatialInputGate.Permit legacy = g.legacyPermit();
+        NativeSpatialInputGate.Dispatch outstanding = g.beginDispatch(legacy,T);
+        assertNotNull(outstanding);
+        assertFalse(g.dispatchIdle());
+        NativeSpatialInputGate.Freeze key = g.freeze(g.bridgeSession,1);
+        assertNull(g.beginDispatch(legacy,T));
+        assertTrue(g.ackExternal(key));
+        assertFalse(g.ackWeb(key));
+        assertFalse(g.drained(key));
+        assertNull(g.openOrRefresh(key,proof(1,T),T));
+        // Previously admitted synchronous event may finish, but cannot be
+        // mistaken for a drained callback before returning.
+        assertTrue(g.finishDispatch(outstanding));
+        assertTrue(g.dispatchIdle());
+        assertTrue(g.ackWeb(key));
+        assertTrue(g.drained(key));
+    }
+
+    @Test public void retiredTaggedDispatchBlocksNextFreezeUntilExactRelease() {
+        NativeSpatialInputGate g = new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze first = g.freeze(g.bridgeSession,1);
+        g.ackWeb(first); g.ackExternal(first);
+        NativeSpatialInputGate.OpenAck a = g.openOrRefresh(first,proof(1,T),T);
+        assertNotNull(a);
+        NativeSpatialInputGate.Dispatch old = g.beginDispatch(a.permit,T+1);
+        assertNotNull(old);
+        assertSame(a.permit,g.retireExact(first));
+        assertNull(g.beginDispatch(a.permit,T+2));
+        NativeSpatialInputGate.Freeze next = g.freeze(g.bridgeSession,2);
+        g.ackExternal(next);
+        assertFalse(g.ackWeb(next));
+        assertFalse(g.dispatchIdle());
+        // A foreign and a duplicate completion cannot drain this gate.
+        NativeSpatialInputGate other = new NativeSpatialInputGate();
+        NativeSpatialInputGate.Dispatch foreign = other.beginDispatch(other.legacyPermit(),T);
+        assertNotNull(foreign);
+        assertFalse(g.finishDispatch(foreign));
+        assertFalse(g.dispatchIdle());
+        assertTrue(g.finishDispatch(old));
+        assertFalse(g.finishDispatch(old));
+        assertTrue(g.dispatchIdle());
+        assertTrue(g.ackWeb(next));
+        NativeSpatialInputGate.OpenAck b = g.openOrRefresh(next,proof(2,T+3),T+3);
+        assertNotNull(b);
+        NativeSpatialInputGate.Dispatch current = g.beginDispatch(b.permit,T+4);
+        assertNotNull(current);
+        assertFalse(g.finishDispatch(old));
+        assertFalse(g.dispatchIdle());
+        assertTrue(g.finishDispatch(current));
+        assertTrue(g.dispatchIdle());
+        assertTrue(other.finishDispatch(foreign));
+    }
+
+    @Test public void independentAdmissionsRequireEveryReservationToReturn() {
+        NativeSpatialInputGate g = new NativeSpatialInputGate();
+        NativeSpatialInputGate.Permit legacy = g.legacyPermit();
+        NativeSpatialInputGate.Dispatch one = g.beginDispatch(legacy,T);
+        NativeSpatialInputGate.Dispatch two = g.beginDispatch(legacy,T);
+        assertNotNull(one); assertNotNull(two);
+        NativeSpatialInputGate.Freeze key = g.freeze(g.bridgeSession,1);
+        assertTrue(g.finishDispatch(two));
+        assertFalse(g.ackWeb(key));
+        assertFalse(g.finishDispatch(two));
+        assertFalse(g.dispatchIdle());
+        assertTrue(g.finishDispatch(one));
+        assertTrue(g.ackWeb(key));
+    }
 }

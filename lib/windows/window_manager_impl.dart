@@ -18,10 +18,16 @@ import 'web_window_options.dart';
 /// a private virtual display; widget windows are plain widgets. Both are
 /// placed in the room by yaw, pitch and distance.
 class WindowManagerImpl extends WindowManager {
-  WindowManagerImpl({required this.input, required this.currentGaze, this._currentPose, this.inputFence});
+  WindowManagerImpl({required this.input, required this.currentGaze, this._currentPose, this.inputFence, this.spatialWireFor});
 
   final InputHub input;
   final SpatialInputFence? inputFence;
+  final SpatialWire? Function(SpatialInputLease)? spatialWireFor;
+  bool get _tagged => inputFence?.legacy == false;
+  SpatialWire? _wire(SpatialInputLease? lease) =>
+      _tagged && lease != null ? spatialWireFor?.call(lease) : null;
+  bool _physicalWeb(String id,int? lifetime) => lifetime != null && _ownsWindow(id,lifetime) &&
+      _physical[id]?.lifetime == lifetime && _physical[id]?.kind == WindowKind.web;
   bool _admitted(SpatialInputLease? lease) => inputFence == null || inputFence!.admits(lease);
   static const _inputClosed = InputResult(ok: false, error: 'spatial input frozen');
 
@@ -40,12 +46,14 @@ class WindowManagerImpl extends WindowManager {
   StreamSubscription<Map<String, dynamic>>? _webEvents;
   int _nextZ = 1;
   int _nextLifetime = 0;
+  int _nextContactId = 0;
   bool _disposed = false;
   final Map<String, int> _lifetimes = {};
   final Map<String, ({int lifetime, WindowKind kind})> _physical = {};
   final Map<String, Future<void>> _windowTails = {};
   final Map<String, ({int lifetime, Offset from, Stopwatch clock, SpatialInputLease? lease, Object? token})> _nativeTouches = {};
-  final Map<String, ({int lifetime, Offset last, SpatialInputLease? lease, Object? token})> _webTouches = {};
+  final Map<String, ({int lifetime, Offset last, SpatialInputLease? lease, Object? token,
+      SpatialWire? wire, int? contactId})> _webTouches = {};
   final Set<Future<bool>> _webCancelPending = {};
   bool _webCancelFailed = false;
 
@@ -455,34 +463,41 @@ class WindowManagerImpl extends WindowManager {
     if (w == null) return const InputResult(ok: false, error: 'unknown window');
     if (!w.ready) return InputResult.notReady;
     if (w.spec.kind == WindowKind.widget) return _injectWidget(w, action, lease);
-    if (w.spec.kind == WindowKind.native) return _injectNative(w, action, lease);
+    if (w.spec.kind == WindowKind.native) {
+      if (_tagged) return const InputResult(ok:false,error:'external spatial input unavailable');
+      return _injectNative(w, action, lease);
+    }
     if (w.spec.kind != WindowKind.web) return const InputResult(ok: false, error: 'unknown window kind');
+    final tagged = _tagged;
+    final lifetime = _lifetimes[id];
+    final wire = _wire(lease);
+    if (tagged && (wire == null || !_physicalWeb(id,lifetime) || !_admitted(lease))) return _inputClosed;
     final sw = Stopwatch()..start();
     try {
       switch (action) {
         case TapAction(:final x, :final y):
-          await WebChannel.tap(id, x.clamp(0, 1), y.clamp(0, 1));
+          await WebChannel.tap(id, x.clamp(0, 1), y.clamp(0, 1), spatial:wire,generation:lifetime);
         case LongPressAction(:final x, :final y, :final ms):
-          await WebChannel.tap(id, x.clamp(0, 1), y.clamp(0, 1), holdMs: ms);
+          await WebChannel.tap(id, x.clamp(0, 1), y.clamp(0, 1), holdMs: ms, spatial:wire,generation:lifetime);
         case SwipeAction(:final x1, :final y1, :final x2, :final y2, :final ms):
-          await WebChannel.swipe(id, x1, y1, x2, y2, ms: ms);
+          await WebChannel.swipe(id, x1, y1, x2, y2, ms: ms, spatial:wire,generation:lifetime);
         case ScrollAction(:final x, :final y, :final dx, :final dy):
           // The finger moves against the content direction.
-          await WebChannel.swipe(id, x, y, (x - dx).clamp(0.02, 0.98), (y - dy).clamp(0.02, 0.98), ms: 350);
+          await WebChannel.swipe(id, x, y, (x - dx).clamp(0.02, 0.98), (y - dy).clamp(0.02, 0.98), ms: 350, spatial:wire,generation:lifetime);
         case TypeAction(:final text):
           if (w.secureFieldFocused) {
             // Typing into a password field is allowed; it is never read back.
           }
-          final r = await WebChannel.type(id, text);
+          final r = await WebChannel.type(id, text, spatial:wire,generation:lifetime);
           if (r == 'none') return InputResult(ok: false, error: 'no field is focused', latencyMs: sw.elapsedMilliseconds);
         case KeyAction(:final key):
           if (key == InputKey.home) return const InputResult(ok: false, error: 'home is a shell action');
-          final r = await WebChannel.key(id, key.name);
+          final r = await WebChannel.key(id, key.name, spatial:wire,generation:lifetime);
           if (r == 'none') return InputResult(ok: false, error: 'nothing focused', latencyMs: sw.elapsedMilliseconds);
         case NavigateAction(:final url):
           await WebChannel.navigate(id, url);
       }
-      if (!_admitted(lease)) return _inputClosed;
+      if (!_admitted(lease) || (tagged && !_physicalWeb(id,lifetime))) return _inputClosed;
       lastActionMs = sw.elapsedMilliseconds;
       return InputResult(ok: true, latencyMs: sw.elapsedMilliseconds);
     } catch (e) {
@@ -493,6 +508,7 @@ class WindowManagerImpl extends WindowManager {
   /// Native windows (Shizuku): the action becomes an `input -d` command run
   /// by the shell user on the window's virtual display.
   Future<InputResult> _injectNative(WindowState w, InputAction action, SpatialInputLease? lease) async {
+    if (_tagged) return const InputResult(ok:false,error:'external spatial input unavailable');
     if (!_admitted(lease)) return _inputClosed;
     final sw = Stopwatch()..start();
     try {
@@ -580,7 +596,10 @@ class WindowManagerImpl extends WindowManager {
   /// a delayed touch swipe competing with a click/drag. Native external
   /// windows currently expose only tap/swipe and deliberately ignore wheel.
   Future<void> mouseWheel(String id, Offset normalised, Offset delta) async {
-    if (inputFence?.permits() == false) return;
+    final lease = inputFence?.snapshot();
+    if (!_admitted(lease)) return;
+    final wire = _wire(lease);
+    if (_tagged && wire == null) return;
     final w = byId(id);
     final lifetime = _lifetimes[id];
     if (w == null || !w.ready || w.textureId == null || w.spec.kind != WindowKind.web ||
@@ -591,7 +610,7 @@ class WindowManagerImpl extends WindowManager {
     try {
       await WebChannel.mouseWheel(id, lifetime,
           normalised.dx.clamp(0.0, 1.0).toDouble(),
-          normalised.dy.clamp(0.0, 1.0).toDouble(), delta.dx, delta.dy);
+          normalised.dy.clamp(0.0, 1.0).toDouble(), delta.dx, delta.dy, spatial:wire);
     } catch (_) {
       // Closing the page or a rejected vendor wheel event is not fatal.
       // Never fall back to an asynchronous swipe.
@@ -625,37 +644,63 @@ class WindowManagerImpl extends WindowManager {
     final point = Offset(normalised.dx.clamp(0, 1), normalised.dy.clamp(0, 1));
     if (w.spec.kind == WindowKind.web) {
       final previous = _webTouches[id];
-      if (action == 'cancel') {
-        if (tagged) {
-          if (previous != null && sameContact(previous.lease, previous.token)) {
-            await _cancelWebTouch(id);
-          }
+      if (tagged) {
+        if (action == 'cancel') {
+          if (previous != null && sameContact(previous.lease,previous.token)) await _cancelWebTouch(id);
           return;
         }
+        if (action == 'down') {
+          if (previous != null || contactToken == null) return;
+          final lifetime = _lifetimes[id];
+          final wire = _wire(lease);
+          if (!_physicalWeb(id,lifetime) || lifetime == null || wire == null || !_admitted(lease) ||
+              _nextContactId >= 0xFFFFFFFFFFFF) {
+            return;
+          }
+          final contact = (lifetime:lifetime,last:point,lease:lease,token:contactToken,
+              wire:wire,contactId:++_nextContactId);
+          _webTouches[id] = contact;
+          // Retain the exact contact until a terminal native acknowledgement
+          // or freeze/drain. A lost DOWN acknowledgement is not a proven no-op.
+          await _sendTaggedWebTouch(id,action,point,wire,lifetime,contact.contactId,lease);
+          return;
+        }
+        if ((action != 'move' && action != 'up') || previous == null ||
+            previous.wire == null || previous.contactId == null ||
+            !sameContact(previous.lease,previous.token) || !_physicalWeb(id,previous.lifetime) ||
+            !_admitted(previous.lease)) {
+          return;
+        }
+        final contact = (lifetime:previous.lifetime,last:point,lease:previous.lease,
+            token:previous.token,wire:previous.wire,contactId:previous.contactId);
+        _webTouches[id] = contact;
+        // Do not remove before a successful terminal ACK. A delayed failure
+        // must leave the original wire available to the exact native drain.
+        final sent = await _sendTaggedWebTouch(id,action,point,contact.wire!,contact.lifetime,
+            contact.contactId!,contact.lease);
+        if (sent && action == 'up' && _webTouches[id] == contact) _webTouches.remove(id);
+        return;
+      }
+      if (action == 'cancel') {
         _webTouches.remove(id);
         await _sendTrackedWebCancel(id, point);
         return;
       } else if (action == 'down') {
-        if (tagged && previous != null) return;
         final lifetime = _lifetimes[id];
-        if (lifetime != null) _webTouches[id] = (lifetime: lifetime, last: point, lease: lease, token: contactToken);
+        if (lifetime != null) _webTouches[id] = (lifetime: lifetime, last: point, lease: lease, token: contactToken, wire:null, contactId:null);
       } else if (action == 'move' || action == 'up') {
-        if (tagged && (previous == null || !sameContact(previous.lease, previous.token) ||
-            !_admitted(previous.lease) || !_ownsWindow(id, previous.lifetime))) {
-          return;
-        }
         if (action == 'up') {
           _webTouches.remove(id);
         } else if (previous != null) {
-          _webTouches[id] = (lifetime: previous.lifetime, last: point, lease: previous.lease, token: previous.token);
+          _webTouches[id] = (lifetime: previous.lifetime, last: point, lease: previous.lease, token: previous.token, wire:null, contactId:null);
         }
       }
       await WebChannel.touch(id, action, point.dx, point.dy);
     } else if (w.spec.kind == WindowKind.native) {
+      if (tagged) return; // Tagged external injection is explicitly unavailable.
       // Shizuku has no raw cancellation. Only a still-owned released
       // contact may submit a complete native tap/swipe.
       if (action == 'down') {
-        if (tagged && _nativeTouches.containsKey(id)) return;
         final lifetime = _lifetimes[id];
         if (lifetime != null) {
           _nativeTouches[id] = (lifetime: lifetime, from: point,
@@ -683,14 +728,40 @@ class WindowManagerImpl extends WindowManager {
     }
   }
 
+  Future<bool> _sendTaggedWebTouch(String id,String action,Offset point,
+      SpatialWire wire,int lifetime,int contactId,SpatialInputLease? lease) async {
+    try {
+      await WebChannel.touch(id,action,point.dx,point.dy,spatial:wire,
+          generation:lifetime,contactId:contactId);
+      return true;
+    } catch (_) {
+      // A rejected or lost native acknowledgement cannot prove the old
+      // contact was cancelled. Keep its original stamp for exact drain.
+      // If the old record was already drained, don't poison a newer lease.
+      final current = _webTouches[id];
+      if (current != null && current.contactId == contactId && identical(current.lease,lease)) {
+        _webCancelFailed = true;
+        final fence = inputFence;
+        if (fence != null && identical(fence.lease,lease) && !fence.closed) {
+          fence.beginFreeze();
+        }
+      }
+      return false;
+    }
+  }
+
   Future<void> _cancelWebTouch(String id) async {
     final contact = _webTouches.remove(id);
     if (contact == null || !_ownsWindow(id, contact.lifetime)) return;
-    await _sendTrackedWebCancel(id, contact.last);
+    await _sendTrackedWebCancel(id, contact.last, wire:contact.wire,
+        lifetime:contact.lifetime, contactId:contact.contactId);
   }
 
-  Future<void> _sendTrackedWebCancel(String id, Offset point) async {
-    final pending = WebChannel.touch(id, 'cancel', point.dx, point.dy)
+  Future<void> _sendTrackedWebCancel(String id, Offset point, {
+    SpatialWire? wire,int? lifetime,int? contactId,
+  }) async {
+    final pending = WebChannel.touch(id, 'cancel', point.dx, point.dy,
+        spatial:wire,generation:lifetime,contactId:contactId)
         .then<bool>((_) => true, onError: (Object _, StackTrace _) => false);
     _webCancelPending.add(pending);
     try {

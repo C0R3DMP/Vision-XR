@@ -7,6 +7,7 @@ import '../core/spatial_input_fence.dart';
 
 typedef TaggedNaturalOwner = ({int session, int cameraEpoch, int cameraRevision});
 typedef TaggedPrepare = ({int bridgeSession, int inputEpoch, GeometryTag tag});
+typedef TaggedThaw = ({TaggedPrepare request, int deadlineNs});
 typedef TaggedReceipt = ({TaggedPrepare request, GeometryReceipt receipt, int presentedNs});
 
 /// Reject coerced doubles, strings, incomplete tuples and unsupported modes.
@@ -47,6 +48,24 @@ abstract final class TaggedNaturalWire {
   static bool prepared(Object? raw, TaggedPrepare expected) =>
       raw is Map && raw['phase'] == 'prepared' && request(raw) == expected;
 
+  static Map<String,Object> proof(TaggedReceipt r) => {
+    ...encode(r.request), 'latchOrdinal':r.receipt.latchOrdinal,
+    'captureNs':r.receipt.captureNs,'uiPoseNs':r.receipt.uiPoseNs,'presentedNs':r.presentedNs,
+  };
+
+  static TaggedThaw? admitted(Object? raw, TaggedReceipt proof, String phase) {
+    final expected = proof.request;
+    if (raw is! Map || request(raw) != expected || raw['phase'] != phase ||
+        raw['webAdmitted'] != true || raw['externalDrained'] != true ||
+        raw['externalEnabled'] != false ||
+        positive(raw['latchOrdinal']) != proof.receipt.latchOrdinal ||
+        positive(raw['captureNs']) != proof.receipt.captureNs ||
+        positive(raw['uiPoseNs']) != proof.receipt.uiPoseNs ||
+        positive(raw['presentedNs']) != proof.presentedNs) { return null; }
+    final end = positive(raw['deadlineNs']);
+    return end == null ? null : (request:expected,deadlineNs:end);
+  }
+
   static TaggedReceipt? receipt(Object? raw) {
     if (raw is! Map) return null;
     final r = request(raw);
@@ -83,17 +102,21 @@ final class _Attempt {
   final SpatialInputLease lease;
   TaggedPrepare? request;
   bool rendered = false;
+  bool mayOpen = false, opened = false, sending = false;
+  TaggedReceipt? queued;
+  int? nativeDeadline;
 }
 
-/// Opt-in presentation only; there is deliberately no input-thaw operation
-/// here. The default full app never invokes begin. R32 must add an actual
-/// native proof-bound thaw before any user-facing activation.
+/// Opt-in exact presentation with proof-bound WebView thaw. External input
+/// remains disabled natively. Default full app never invokes begin.
 final class TaggedNaturalCoordinator extends ChangeNotifier {
   TaggedNaturalCoordinator({
     required this.transaction, required this.fence, required this.nowNs,
     required this.drainNative, required this.bridgeSession, required this.ready,
     required this.owner, required this.prepare, required this.presentedScene,
-  });
+    required this.admitNative,
+  }) { fence.addListener(_fenceChanged); }
+  final Future<TaggedThaw?> Function(TaggedReceipt,bool refresh) admitNative;
   final GeometryTransaction transaction;
   final SpatialInputFence fence;
   final int? Function() nowNs;
@@ -123,7 +146,25 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
     return now;
   }
   bool _owns(_Attempt a) => !_disposed && identical(_attempt,a) &&
-      a.scene.same(_observed) && fence.ownsClosed(a.lease) && ready(a.scene);
+      a.scene.same(_observed) && identical(fence.lease,a.lease) && !fence.disposed && ready(a.scene);
+
+  TaggedPrepare? openedRequestFor(SpatialInputLease lease) {
+    final a = _attempt;
+    return a != null && _owns(a) && a.opened && identical(a.lease,lease) &&
+        fence.admits(lease) ? a.request : null;
+  }
+
+  void _fenceChanged() {
+    final a = _attempt;
+    if (a != null && (!identical(fence.lease,a.lease) || (a.opened && fence.closed))) {
+      _abort(a,deferNotify:true);
+    }
+  }
+
+  void retired(TaggedPrepare request) {
+    final a = _attempt;
+    if (a != null && a.request == request) _abort(a);
+  }
 
   /// Called during shell build: update observation immediately, defer only
   /// the notification/further cancellation to avoid setState during build.
@@ -151,6 +192,8 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
       final current = _attempt;
       return current == null ? false : _abort(current);
     }
+    final previous = _attempt;
+    if (previous != null) _abort(previous);
     _watchdog?.cancel();
     _watchdog = null;
     transaction.abort();
@@ -165,7 +208,7 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
     notifyListeners();
     try {
       final drained = await drainNative(lease).timeout(const Duration(seconds: 4), onTimeout: () => false);
-      if (!drained || !_owns(a) || !fence.drained(lease)) return _abort(a);
+      if (!drained || !_owns(a) || !fence.ownsClosed(lease) || !fence.drained(lease)) return _abort(a);
       final bridge = bridgeSession();
       if (bridge == null || bridge <= 0) return _abort(a);
       // A callback may return a covariant Future<non-null owner>. The
@@ -203,7 +246,7 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
       _renderTag = tag;
       notifyListeners();
       _arm(a);
-      return _owns(a) && _renderTag == tag; // prepared only, NOT presentation or thaw.
+      return _owns(a) && _renderTag == tag; // prepared only; exact receipt drives admission separately.
     } catch (_) {
       return _abort(a);
     }
@@ -223,9 +266,48 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
         !transaction.presented(incoming.receipt,now)) {
       return;
     }
-    presentedScene(incoming.receipt.tag);
+    a.queued = incoming;
     _arm(a);
+    if (_owns(a) && !a.sending) unawaited(_sendAdmission(a));
     notifyListeners();
+  }
+
+  Future<void> _sendAdmission(_Attempt a) async {
+    if (a.sending || !_owns(a)) return;
+    a.sending = true;
+    try {
+      while (_owns(a) && a.queued != null) {
+        final proof = a.queued!;
+        a.queued = null;
+        a.mayOpen = true;
+        final ack = await admitNative(proof,a.opened).timeout(const Duration(milliseconds:650));
+        final now = _clock();
+        final req = a.request;
+        if (!_owns(a) || ack == null || req == null || ack.request != req || now == null ||
+            ack.deadlineNs <= now || !transaction.permitsInput(req.tag,now) ||
+            ack.deadlineNs > proof.receipt.captureNs + GeometryTransaction.liveNs + 1 ||
+            ack.deadlineNs > proof.receipt.uiPoseNs + GeometryTransaction.uiLiveNs + 1 ||
+            ack.deadlineNs > proof.presentedNs + GeometryTransaction.watchdogNs) {
+          _abort(a); return;
+        }
+        // The scene tag authorizes input only after the exact native ACK.
+        presentedScene(req.tag);
+        a.nativeDeadline = ack.deadlineNs;
+        if (!fence.setNativeDeadline(a.lease, req.tag, ack.deadlineNs)) { _abort(a); return; }
+        if (!a.opened) {
+          // External remains disabled natively; both acknowledgement slots
+          // are required to prove completion of the closure barrier.
+          if (!fence.acknowledgeWebThaw(a.lease,req.tag) ||
+              !fence.acknowledgeExternalThaw(a.lease,req.tag) ||
+              !fence.openExact(a.lease,req.tag)) { _abort(a); return; }
+          a.opened = true;
+        }
+        if (!_owns(a)) { _abort(a); return; }
+        _arm(a);
+        notifyListeners();
+      }
+    } catch (_) { _abort(a); }
+    finally { a.sending = false; }
   }
 
   void _arm(_Attempt a) {
@@ -233,8 +315,10 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
     _watchdog?.cancel();
     final now = _clock();
     final tag = _renderTag;
-    final end = tag == null ? transaction.deadlineNs :
+    final localEnd = tag == null ? transaction.deadlineNs :
         (transaction.inputDeadlineNs(tag) ?? transaction.deadlineNs);
+    final cap = a.nativeDeadline;
+    final end = cap == null || localEnd < cap ? localEnd : cap;
     if (now == null || end <= now) { _abort(a); return; }
     _watchdog = Timer(Duration(microseconds: (end-now+999) ~/ 1000), () {
       if (!identical(_attempt,a)) return;
@@ -251,9 +335,19 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
     _renderTag = null;
     transaction.abort();
     presentedScene(null);
-    // R31 never opens this lease. Remain frozen on failure; a next explicit
-    // attempt begins a fresh exact freeze and monotonically higher generation.
-    if (!_disposed && !fence.closed) fence.beginFreeze();
+    // Once native may have admitted input, retire its lease even if the
+    // acknowledgement timed out before Dart observed admission.
+    if (!_disposed && (a.mayOpen || !fence.closed)) {
+      final lease = identical(fence.lease,a.lease) ? fence.beginFreeze(deferNotify:deferNotify) :
+          (fence.closed ? fence.lease : fence.beginFreeze(deferNotify:deferNotify));
+      if (lease != null) {
+        scheduleMicrotask(() {
+          if (!_disposed && fence.ownsClosed(lease)) {
+            unawaited(drainNative(lease).then<void>((_) {},onError:(Object _,StackTrace _) {}));
+          }
+        });
+      }
+    }
     if (!_disposed) {
       if (deferNotify) {
         if (!_notifyPending) {
@@ -278,6 +372,9 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
 
   @override
   void dispose() {
+    fence.removeListener(_fenceChanged);
+    final a = _attempt;
+    if (a != null) _abort(a);
     _disposed = true;
     _watchdog?.cancel();
     _attempt = null;

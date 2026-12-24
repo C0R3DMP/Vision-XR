@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import '../../app/tagged_natural.dart';
+
 /// Thin wrappers over the Kotlin modules. Nothing above lib/core calls these.
 class ShellChannel {
   static const _m = MethodChannel('orion/shell');
@@ -169,10 +171,28 @@ typedef NativeSpatialDrainAck = ({
 });
 
 /// One control channel closes both native input participants atomically.
-/// The native renderer does not yet supply a tagged presentation receipt,
-/// so production thaw must fail closed in this revision.
+/// Tagged thaw/refresh requires the exact real native presentation receipt.
+/// The full shell has no default tagged activation in this revision.
 class NativeSpatialInputChannel {
   static const _m = MethodChannel('orion/spatial_input');
+
+  static void onTaggedRetired(void Function(TaggedPrepare)? listener) {
+    _m.setMethodCallHandler(listener == null ? null : (call) async {
+      if (call.method == 'taggedNaturalRetired') {
+        final args = call.arguments;
+        final request = TaggedNaturalWire.request(args);
+        if (request != null && args is Map && args['reason'] is String &&
+            (args['reason'] as String).isNotEmpty) { listener(request); }
+      }
+      return null;
+    });
+  }
+
+  static Future<TaggedThaw?> admitTagged(TaggedReceipt receipt,bool refresh) async {
+    final raw = await _m.invokeMethod<Object?>(refresh ? 'refresh' : 'thaw',
+        TaggedNaturalWire.proof(receipt));
+    return TaggedNaturalWire.admitted(raw,receipt,refresh ? 'refreshed' : 'thawed');
+  }
 
   static Future<int?> session() async {
     final data = await _m.invokeMethod<Map<Object?, Object?>>('session');
@@ -195,6 +215,31 @@ class NativeSpatialInputChannel {
   }
 }
 
+/// Immutable wire identity of an actual opened tagged spatial lease. Window
+/// lifetime/contact identity is bound separately at the actual dispatch site.
+final class SpatialWire {
+  const SpatialWire({
+    required this.bridgeSession, required this.epoch, required this.renderSession,
+    required this.generation, required this.cameraEpoch, required this.cameraRevision,
+    required this.mode,
+  });
+  final int bridgeSession, epoch, renderSession, generation, cameraEpoch, cameraRevision;
+  final String mode;
+  Map<String, Object> get envelope => {
+    'bridgeSession': bridgeSession, 'epoch': epoch, 'renderSession': renderSession,
+    'generation': generation, 'cameraEpoch': cameraEpoch, 'cameraRevision': cameraRevision,
+    'mode': mode,
+  };
+  Map<String, Object> windowFields(int? lifetime, {int? contactId, bool raw = false}) {
+    if (mode != 'natural' || bridgeSession <= 0 || epoch <= 0 ||
+        renderSession <= 0 || generation <= 0 || cameraEpoch <= 0 || cameraRevision <= 0 ||
+        lifetime == null || lifetime <= 0 || (raw && (contactId == null || contactId <= 0))) {
+      throw ArgumentError('invalid tagged window identity');
+    }
+    return {'spatial': envelope, 'generation': lifetime, if (raw) 'contactId': contactId!};
+  }
+}
+
 class WebChannel {
   static const _m = MethodChannel('orion/web');
   static const _e = EventChannel('orion/web/events');
@@ -208,19 +253,28 @@ class WebChannel {
   static Future<void> navigate(String id, String url) => _m.invokeMethod('navigate', {'id': id, 'url': url});
   static Future<bool> back(String id) async => (await _m.invokeMethod<bool>('back', {'id': id})) ?? false;
   static Future<void> reload(String id) => _m.invokeMethod('reload', {'id': id});
-  static Future<void> touch(String id, String action, double x, double y) =>
-      _m.invokeMethod('touch', {'id': id, 'action': action, 'x': x, 'y': y});
+  static Future<void> touch(String id, String action, double x, double y,
+      {SpatialWire? spatial, int? generation, int? contactId}) =>
+      _m.invokeMethod('touch', {'id': id, 'action': action, 'x': x, 'y': y,
+        if (spatial != null) ...spatial.windowFields(generation,contactId: contactId,raw: true)});
   /// A real wheel event, not a series of synthesized finger swipes.
   static Future<bool> mouseWheel(String id, int generation, double x, double y,
-      double dx, double dy) async =>
+      double dx, double dy, {SpatialWire? spatial}) async =>
       (await _m.invokeMethod<bool>('mouseWheel', {'id': id, 'generation': generation,
-        'x': x, 'y': y, 'dx': dx, 'dy': dy})) ?? false;
-  static Future<void> tap(String id, double x, double y, {int holdMs = 60}) =>
-      _m.invokeMethod('tap', {'id': id, 'x': x, 'y': y, 'holdMs': holdMs});
-  static Future<void> swipe(String id, double x1, double y1, double x2, double y2, {int ms = 300}) =>
-      _m.invokeMethod('swipe', {'id': id, 'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'ms': ms});
-  static Future<String?> type(String id, String text) => _m.invokeMethod<String>('type', {'id': id, 'text': text});
-  static Future<String?> key(String id, String key) => _m.invokeMethod<String>('key', {'id': id, 'key': key});
+        'x': x, 'y': y, 'dx': dx, 'dy': dy,
+        if (spatial != null) ...spatial.windowFields(generation)})) ?? false;
+  static Future<void> tap(String id, double x, double y,
+      {int holdMs = 60, SpatialWire? spatial, int? generation}) =>
+      _m.invokeMethod('tap', {'id': id, 'x': x, 'y': y, 'holdMs': holdMs,
+        if (spatial != null) ...spatial.windowFields(generation)});
+  static Future<void> swipe(String id, double x1, double y1, double x2, double y2,
+      {int ms = 300, SpatialWire? spatial, int? generation}) =>
+      _m.invokeMethod('swipe', {'id': id, 'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'ms': ms,
+        if (spatial != null) ...spatial.windowFields(generation)});
+  static Future<String?> type(String id, String text, {SpatialWire? spatial, int? generation}) =>
+      _m.invokeMethod<String>('type', {'id': id, 'text': text, if (spatial != null) ...spatial.windowFields(generation)});
+  static Future<String?> key(String id, String key, {SpatialWire? spatial, int? generation}) =>
+      _m.invokeMethod<String>('key', {'id': id, 'key': key, if (spatial != null) ...spatial.windowFields(generation)});
   static Future<String?> eval(String id, String js) => _m.invokeMethod<String>('eval', {'id': id, 'js': js});
   static Future<Uint8List?> screenshot(String id, {int maxSide = 1024, bool png = false}) =>
       _m.invokeMethod<Uint8List>('screenshot', {'id': id, 'maxSide': maxSide, 'png': png});
