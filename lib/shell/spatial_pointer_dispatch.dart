@@ -64,7 +64,9 @@ final class SpatialPointerDispatch {
 
   PointerEvent _normalizeCancel(PointerEvent e) {
     if (fence.legacy || e is! PointerCancelEvent ||
-        e.device != 0 || e.timeStamp != Duration.zero) return e;
+        e.device != 0 || e.timeStamp != Duration.zero) {
+      return e;
+    }
     final previous = _contacts[e.pointer]?.event;
     if (previous == null) return e;
     // Framework pointer-only cancellation must retain the real device/kind
