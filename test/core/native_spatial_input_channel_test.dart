@@ -10,6 +10,25 @@ void main() {
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
+  test('trial arm accepts only exact explicit bridge ACK; terminal exit exact', () async {
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel,(call) async {
+      calls.add(call);
+      if (call.method == 'armTrial') return {'bridgeSession':19,'phase':'trialArmed'};
+      return call.method == 'endTrial';
+    });
+    expect(await NativeSpatialInputChannel.armTrial(0),isFalse);
+    expect(calls,isEmpty);
+    expect(await NativeSpatialInputChannel.armTrial(19),isTrue);
+    expect(await NativeSpatialInputChannel.endTrial(19),isTrue);
+    expect(calls.map((c)=>c.method),['armTrial','endTrial']);
+    for (final payload in [null,{'bridgeSession':19.0,'phase':'trialArmed'},
+      {'bridgeSession':20,'phase':'trialArmed'}, {'bridgeSession':19,'phase':'drained'}]) {
+      messenger.setMockMethodCallHandler(channel,(_) async=>payload);
+      expect(await NativeSpatialInputChannel.armTrial(19),isFalse);
+    }
+  });
+
   test('native barrier requires exact session epoch phase and both drains', () async {
     final calls = <MethodCall>[];
     messenger.setMockMethodCallHandler(channel, (call) async {

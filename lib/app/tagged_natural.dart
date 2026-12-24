@@ -114,9 +114,10 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
     required this.transaction, required this.fence, required this.nowNs,
     required this.drainNative, required this.bridgeSession, required this.ready,
     required this.owner, required this.prepare, required this.presentedScene,
-    required this.admitNative,
+    required this.admitNative, this.onAbort,
   }) { fence.addListener(_fenceChanged); }
   final Future<TaggedThaw?> Function(TaggedReceipt,bool refresh) admitNative;
+  final VoidCallback? onAbort;
   final GeometryTransaction transaction;
   final SpatialInputFence fence;
   final int? Function() nowNs;
@@ -138,6 +139,7 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
   int _lastNow = 0;
   bool get requested => _everStarted;
   GeometryTag? get renderTag => _renderTag;
+  bool get canBegin => !_disposed && !_everStarted && _observed != null && ready(_observed!);
 
   int? _clock() {
     final now = nowNs();
@@ -335,6 +337,7 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
     _renderTag = null;
     transaction.abort();
     presentedScene(null);
+    onAbort?.call();
     // Once native may have admitted input, retire its lease even if the
     // acknowledgement timed out before Dart observed admission.
     if (!_disposed && (a.mayOpen || !fence.closed)) {

@@ -38,6 +38,68 @@ class MainActivity : FlutterActivity() {
     private var thermalForeground = false
     private var thermalNotice = false
     private var workPaused = false
+    private var unregisterTrialBack: (() -> Unit)? = null
+    private val trialHandler by lazy { android.os.Handler(mainLooper) }
+    private var trialWatchdog: Runnable? = null
+
+    private fun cancelTrialWatchdog() {
+        trialWatchdog?.let { trialHandler.removeCallbacks(it) }
+        trialWatchdog = null
+    }
+
+    /** Android owns escape, even when the Dart event loop or input is frozen. */
+    @androidx.annotation.RequiresApi(33)
+    private object TrialBackApi {
+        fun register(activity: MainActivity, exit: () -> Unit): () -> Unit {
+            val callback = android.window.OnBackInvokedCallback { exit() }
+            activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback)
+            return { activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
+        }
+    }
+
+    private fun endTaggedTrial(session: Long, reason: String): Boolean {
+        if (!::nativeSpatialInput.isInitialized) return false
+        val owner = nativeSpatialInput
+        val terminal = owner.endTrial(session) ?: return false
+        android.util.Log.i(TAG, "TAGGED_TRIAL_EXIT " + reason)
+        android.widget.Toast.makeText(this,"XR trial ended. Reopen the app for normal mode.",android.widget.Toast.LENGTH_LONG).show()
+        // Seal admission before cancelling any queued work. Drain is a
+        // bounded best effort: failure is never treated as an ACK or reopen.
+        cancelTrialWatchdog()
+        try { unregisterTrialBack?.invoke() } catch (_: RuntimeException) {}
+        unregisterTrialBack = null
+        val handler = trialHandler
+        val finishOnce = java.util.concurrent.atomic.AtomicBoolean()
+        val close = Runnable {
+            if (finishOnce.compareAndSet(false,true) && nativeSpatialInput === owner) {
+                finish()
+            }
+        }
+        handler.postDelayed(close,1000L)
+        try {
+            if (::webWindows.isInitialized) {
+                webWindows.freezeSpatial(terminal)
+                webWindows.stopMicrophoneRequests()
+            }
+            if (::shizuku.isInitialized) shizuku.drainSpatial(terminal) { handler.post(close) }
+            else handler.post(close)
+        } finally {
+            pauseWork()
+            if (::compositor.isInitialized) compositor.leave("tagged trial ended")
+        }
+        return true
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (::nativeSpatialInput.isInitialized && nativeSpatialInput.trialArmed()) {
+            if (nativeSpatialInput.trialEnding()) finish()
+            else endTaggedTrial(nativeSpatialInput.bridgeSession,"system Back")
+            return
+        }
+        super.onBackPressed()
+    }
 
     // Thermal suspension is synchronous. Activity.onPause may follow later,
     // but must not stop the same modules a second time (or restart them).
@@ -92,6 +154,34 @@ class MainActivity : FlutterActivity() {
             }
             when (call.method) {
                 "session" -> result.success(mapOf("bridgeSession" to inputOwner.bridgeSession))
+                "armTrial" -> {
+                    val a = call.arguments as? Map<*, *>
+                    val session = NativeSpatialInputGate.exactPositive(a?.get("bridgeSession"))
+                    if (session == null || workPaused || !thermalForeground || isFinishing ||
+                        !inputOwner.armTrial(session)) result.success(null)
+                    else {
+                        try {
+                            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                                unregisterTrialBack = TrialBackApi.register(this) {
+                                    endTaggedTrial(session,"system Back")
+                                }
+                            }
+                            trialWatchdog = Runnable {
+                                endTaggedTrial(session,"startup watchdog")
+                            }.also { trialHandler.postDelayed(it,10000L) }
+                            android.widget.Toast.makeText(this,"XR trial active. Use system Back to exit.",android.widget.Toast.LENGTH_LONG).show()
+                            result.success(mapOf("bridgeSession" to session, "phase" to "trialArmed"))
+                        } catch (_: RuntimeException) {
+                            endTaggedTrial(session,"Back registration failed")
+                            result.success(null)
+                        }
+                    }
+                }
+                "endTrial" -> {
+                    val a = call.arguments as? Map<*, *>
+                    val session = NativeSpatialInputGate.exactPositive(a?.get("bridgeSession"))
+                    result.success(session != null && endTaggedTrial(session,"Dart abort"))
+                }
                 "freeze" -> {
                     val args = call.arguments as? Map<*, *>
                     val bridge = NativeSpatialInputGate.exactPositive(args?.get("bridgeSession"))
@@ -124,8 +214,8 @@ class MainActivity : FlutterActivity() {
                     val capture = NativeSpatialInputGate.exactPositive(a?.get("captureNs"))
                     val pose = NativeSpatialInputGate.exactPositive(a?.get("uiPoseNs"))
                     val presented = NativeSpatialInputGate.exactPositive(a?.get("presentedNs"))
-                    if (!::compositor.isInitialized || bridge == null || inputEpoch == null ||
-                        session == null || generation == null || cameraEpoch == null || revision == null ||
+                    if (!::compositor.isInitialized || !inputOwner.trialArmed() || inputOwner.trialEnding() ||
+                        bridge == null || inputEpoch == null || session == null || generation == null || cameraEpoch == null || revision == null ||
                         ordinal == null || capture == null || pose == null || presented == null ||
                         a?.get("mode") != "natural") {
                         result.error("presentation_unavailable","invalid actual receipt identity",null)
@@ -138,6 +228,7 @@ class MainActivity : FlutterActivity() {
                                 result.success(null)
                             } else {
                                 webOwner.armSpatialPermit(permit)
+                                cancelTrialWatchdog()
                                 result.success(ack)
                             }
                         }
@@ -171,10 +262,14 @@ class MainActivity : FlutterActivity() {
             if (nativeSpatialInput === inputOwner) {
                 if (permit != null) webOwner.cancelRetiredSpatialPermit(permit)
                 spatialInputChannel.invokeMethod("taggedNaturalRetired",retired)
+                if (inputOwner.trialArmed()) endTaggedTrial(inputOwner.bridgeSession,"native presentation retired")
             }
         }
         webOwner.onSpatialPermitExpired = { permit -> compositor.taggedPermitExpired(permit) }
-        compositor.onAutoOff = { reason -> compositorChannel.invokeMethod("autoOff", mapOf("reason" to reason)) }
+        compositor.onAutoOff = { reason ->
+            compositorChannel.invokeMethod("autoOff", mapOf("reason" to reason))
+            if (inputOwner.trialArmed()) endTaggedTrial(inputOwner.bridgeSession,"compositor lost")
+        }
         compositorChannel.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
@@ -196,7 +291,8 @@ class MainActivity : FlutterActivity() {
                         val cameraEpoch = NativeSpatialInputGate.exactPositive(a?.get("cameraEpoch"))
                         val revision = NativeSpatialInputGate.exactPositive(a?.get("cameraRevision"))
                         val key = if (bridge != null && inputEpoch != null) inputOwner.drainedExact(bridge,inputEpoch) else null
-                        if (nativeSpatialInput !== inputOwner || key == null || session == null ||
+                        if (nativeSpatialInput !== inputOwner || !inputOwner.trialArmed() ||
+                            inputOwner.trialEnding() || key == null || session == null ||
                             generation == null || cameraEpoch == null || revision == null || a?.get("mode") != "natural") {
                             result.error("geometry_prepare", "invalid owner or drain", null)
                         } else {
@@ -507,6 +603,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (::nativeSpatialInput.isInitialized && nativeSpatialInput.trialEnding()) { finish(); return }
         thermalForeground = true
         thermalNotice = false
         powerManager.addThermalStatusListener(mainExecutor, thermalListener)
@@ -525,6 +622,9 @@ class MainActivity : FlutterActivity() {
     override fun onPause() {
         thermalForeground = false
         powerManager.removeThermalStatusListener(thermalListener)
+        if (::nativeSpatialInput.isInitialized && nativeSpatialInput.trialArmed()) {
+            endTaggedTrial(nativeSpatialInput.bridgeSession,"activity paused")
+        }
         pauseWork()
         super.onPause()
     }
@@ -535,6 +635,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        cancelTrialWatchdog()
+        try { unregisterTrialBack?.invoke() } catch (_: RuntimeException) {}
+        unregisterTrialBack = null
         pauseWork()
         if (::nativeSpatialInput.isInitialized) nativeSpatialInput.dispose()
         unregisterReceiver(commandReceiver)
