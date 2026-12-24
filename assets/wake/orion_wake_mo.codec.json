@@ -1,0 +1,320 @@
+{
+ "model": "orion_wake_mo.onnx",
+ "tag": "mo",
+ "width": {
+  "m": 64,
+  "o": 96
+ },
+ "ensemble_of": [
+  "m",
+  "o"
+ ],
+ "checkpoint_sha256": {
+  "m": "bba51c1f848868f6d8804f9f5c4bb19620d87fd8fcd4d30b0c7180848d20c6cf",
+  "o": "3788f39948615fb853e62c2223e39113255bf2f14df6c87fd7d9561d0fd0f9ba"
+ },
+ "onnx_sha256": "20413836c4d5289eaae4094c2a704c3b432fe2d55ebd7641642604203ab79b4a",
+ "opset": 17,
+ "runtime": "ONNX Runtime CPU, one thread",
+ "parity": {
+  "onnx_vs_evaluator_scores_max_abs_logit": 7.677078247070312e-05,
+  "clips": 400,
+  "windows_per_clip": 32,
+  "onnx_vs_torch_random_input_max_abs": 3.814697265625e-06
+ },
+ "input": {
+  "name": "features",
+  "dtype": "uint8",
+  "shape": [
+   "batch",
+   "frames",
+   40
+  ],
+  "frames_trained": 150,
+  "window_s": 1.5,
+  "frame_step_ms": 10,
+  "frontend": "micro frontend (pymicro-features / TFLite micro_speech): 16 kHz mono, 30 ms window, 10 ms step, 40 channels, noise reduction and PCAN gain control on, log scale; values are feature * 10 as uint8",
+  "normalisation_inside_model": "(x / 10 - 8) / 4"
+ },
+ "output": {
+  "name": "logit",
+  "rule": "the mean of the members' logits (inside the graph)"
+ },
+ "detector": {
+  "score_every_frames": 8,
+  "score_every_ms": 80,
+  "smoothing": "median of the last 3 scores",
+  "fire": "when the smoothed score is at or above the threshold",
+  "refractory_scores": 19,
+  "refractory_s": 1.52,
+  "note": "the thresholds below were measured with exactly this detector (scores every 8 frames, median of 3, no new fire within 19 scores of the last); scoring at another rate or without the median moves the false-wake rate"
+ },
+ "thresholds": {
+  "fa_0.1_per_h": 6.186,
+  "fa_0.5_per_h": 3.912,
+  "fa_1_per_h": 2.801,
+  "note": "logit thresholds set on 150.3 unique hours pooled (heldout2 108.8 h + the first half of every heldout3 stream, 41.5 h); the rate each one gives on 41.5 untouched hours and the hits are in measured_pooled"
+ },
+ "measured_on_heldout2": {
+  "fa_0.1_per_h": {
+   "thr": 5.881,
+   "hits_unseen_voices": 0.8046,
+   "false_wakes": 10,
+   "fa_per_h": 0.0919,
+   "fa_per_h_95ci": [
+    0.044,
+    0.169
+   ],
+   "hit_en": 0.8372,
+   "hit_ar": 0.7744,
+   "hit_bare_name": 0.7881,
+   "hit_hey_name": 0.8347,
+   "hit_name_in_sentence": 0.7702,
+   "hit_0dB": 0.6057,
+   "hit_20dB": 0.938,
+   "false_wakes_by_source": {
+    "masc_test": 1,
+    "masc_dev": 1,
+    "sada_test": 1,
+    "casa_test": 0,
+    "libri_test_clean": 0,
+    "libri_test_other": 0,
+    "libri_dev_other": 0,
+    "libri_dev_clean": 1,
+    "ami_test": 5,
+    "ami_val": 1,
+    "mls_test": 0
+   }
+  },
+  "fa_0.5_per_h": {
+   "thr": 3.362,
+   "hits_unseen_voices": 0.8684,
+   "false_wakes": 54,
+   "fa_per_h": 0.4963,
+   "fa_per_h_95ci": [
+    0.373,
+    0.648
+   ],
+   "hit_en": 0.894,
+   "hit_ar": 0.8446,
+   "hit_bare_name": 0.859,
+   "hit_hey_name": 0.8877,
+   "hit_name_in_sentence": 0.8437,
+   "hit_0dB": 0.7043,
+   "hit_20dB": 0.9651,
+   "false_wakes_by_source": {
+    "masc_test": 7,
+    "masc_dev": 12,
+    "sada_test": 7,
+    "casa_test": 5,
+    "libri_test_clean": 1,
+    "libri_test_other": 1,
+    "libri_dev_other": 1,
+    "libri_dev_clean": 1,
+    "ami_test": 8,
+    "ami_val": 8,
+    "mls_test": 3
+   }
+  },
+  "fa_1_per_h": {
+   "thr": 2.087,
+   "hits_unseen_voices": 0.8967,
+   "false_wakes": 108,
+   "fa_per_h": 0.9927,
+   "fa_per_h_95ci": [
+    0.814,
+    1.199
+   ],
+   "hit_en": 0.9184,
+   "hit_ar": 0.8766,
+   "hit_bare_name": 0.8917,
+   "hit_hey_name": 0.9113,
+   "hit_name_in_sentence": 0.8736,
+   "hit_0dB": 0.7577,
+   "hit_20dB": 0.976,
+   "false_wakes_by_source": {
+    "masc_test": 13,
+    "masc_dev": 21,
+    "sada_test": 10,
+    "casa_test": 14,
+    "libri_test_clean": 1,
+    "libri_test_other": 2,
+    "libri_dev_other": 1,
+    "libri_dev_clean": 2,
+    "ami_test": 13,
+    "ami_val": 28,
+    "mls_test": 3
+   }
+  },
+  "zero_false_wakes_in_set": {
+   "thr": 10.497,
+   "hits_unseen_voices": 0.6354,
+   "fa_per_h_95ci_upper": 0.034
+  }
+ },
+ "measured_on": {
+  "selection_set": "heldout2 (108.79 h) chose the model by the rule fixed before run m; the hits on its evaluation clips (hits_eval_clips_selection_biased) are flattering",
+  "threshold_set": "heldout2 + heldout3 half A, pooled",
+  "untouched": "heldout3 half B (false wakes) and the 114 gen3 val voices (hits_gen3_val_untouched): the honest numbers",
+  "note_heldout2_only_thresholds": "kept in measured_on_heldout2 for reference; on fresh audio they ran 1.5 to 2.4x hot",
+  "selection": "m+o was chosen by run m's rule fixed before training (largest sum of hits at 0.1, 0.5 and 1 FA/h on heldout2 among models costing at most four width-64 members); m+o costs 3.2 (52.8 M multiply-adds per score). Replaces wakeword-jkl-20261123.",
+  "gate": "0.85 hits at 0.1 FA/h (not met by this release)"
+ },
+ "streaming": "keep a ring of the last 150 frames; every 8 frames run the model on it, push the logit into a 3-score median",
+ "measured_pooled": {
+  "pooled_hours": 150.3,
+  "heldout2_hours": 108.8,
+  "heldout3_A_hours": 41.5,
+  "heldout3_B_hours_untouched": 41.5,
+  "members": [
+   "m",
+   "o"
+  ],
+  "points": {
+   "0.1": {
+    "thr": 6.186,
+    "pooled_events": 16,
+    "pooled_fa_per_h": 0.1065,
+    "pooled_fa_ci95": [
+     0.061,
+     0.173
+    ],
+    "untouched_B_events": 9,
+    "untouched_B_fa_per_h": 0.2169,
+    "untouched_B_fa_ci95": [
+     0.099,
+     0.412
+    ],
+    "untouched_B_fires_by_stream": {
+     "cv_ar": 2,
+     "fleurs_ar": 0,
+     "fleurs_en": 0,
+     "ps_test": 5,
+     "vox_test": 0,
+     "yodas_ar": 2
+    },
+    "hits_eval_clips_selection_biased": {
+     "hit": 0.7954,
+     "positives": 13076,
+     "hit_lang_ar": 0.7642,
+     "hit_lang_en": 0.8291,
+     "hit_wake_alone": 0.7791,
+     "hit_wake_carrier": 0.7598,
+     "hit_wake_lead": 0.8259,
+     "hit_snr_0": 0.5933,
+     "hit_snr_10": 0.8697,
+     "hit_snr_20": 0.9341,
+     "hit_snr_5": 0.7809
+    },
+    "hits_gen3_val_untouched": {
+     "hit": 0.8311,
+     "positives": 2878,
+     "hit_lang_ar": 0.8445,
+     "hit_lang_en": 0.8167,
+     "hit_wake_alone": 0.8267,
+     "hit_wake_lead": 0.8365,
+     "hit_snr_0": 0.638,
+     "hit_snr_10": 0.9173,
+     "hit_snr_20": 0.962,
+     "hit_snr_5": 0.819
+    }
+   },
+   "0.5": {
+    "thr": 3.912,
+    "pooled_events": 75,
+    "pooled_fa_per_h": 0.499,
+    "pooled_fa_ci95": [
+     0.393,
+     0.626
+    ],
+    "untouched_B_events": 29,
+    "untouched_B_fa_per_h": 0.6988,
+    "untouched_B_fa_ci95": [
+     0.468,
+     1.004
+    ],
+    "untouched_B_fires_by_stream": {
+     "cv_ar": 6,
+     "fleurs_ar": 0,
+     "fleurs_en": 1,
+     "ps_test": 20,
+     "vox_test": 0,
+     "yodas_ar": 2
+    },
+    "hits_eval_clips_selection_biased": {
+     "hit": 0.8556,
+     "positives": 13076,
+     "hit_lang_ar": 0.8301,
+     "hit_lang_en": 0.8832,
+     "hit_wake_alone": 0.8448,
+     "hit_wake_carrier": 0.8267,
+     "hit_wake_lead": 0.8781,
+     "hit_snr_0": 0.6814,
+     "hit_snr_10": 0.9224,
+     "hit_snr_20": 0.9608,
+     "hit_snr_5": 0.8547
+    },
+    "hits_gen3_val_untouched": {
+     "hit": 0.8808,
+     "positives": 2878,
+     "hit_lang_ar": 0.8847,
+     "hit_lang_en": 0.8766,
+     "hit_wake_alone": 0.88,
+     "hit_wake_lead": 0.8818,
+     "hit_snr_0": 0.7186,
+     "hit_snr_10": 0.9527,
+     "hit_snr_20": 0.9837,
+     "hit_snr_5": 0.8784
+    }
+   },
+   "1.0": {
+    "thr": 2.801,
+    "pooled_events": 151,
+    "pooled_fa_per_h": 1.0047,
+    "pooled_fa_ci95": [
+     0.851,
+     1.178
+    ],
+    "untouched_B_events": 56,
+    "untouched_B_fa_per_h": 1.3495,
+    "untouched_B_fa_ci95": [
+     1.019,
+     1.752
+    ],
+    "untouched_B_fires_by_stream": {
+     "cv_ar": 10,
+     "fleurs_ar": 0,
+     "fleurs_en": 1,
+     "ps_test": 37,
+     "vox_test": 0,
+     "yodas_ar": 8
+    },
+    "hits_eval_clips_selection_biased": {
+     "hit": 0.8814,
+     "positives": 13076,
+     "hit_lang_ar": 0.8598,
+     "hit_lang_en": 0.9047,
+     "hit_wake_alone": 0.8717,
+     "hit_wake_carrier": 0.8612,
+     "hit_wake_lead": 0.899,
+     "hit_snr_0": 0.7296,
+     "hit_snr_10": 0.9379,
+     "hit_snr_20": 0.9702,
+     "hit_snr_5": 0.8852
+    },
+    "hits_gen3_val_untouched": {
+     "hit": 0.9003,
+     "positives": 2878,
+     "hit_lang_ar": 0.9042,
+     "hit_lang_en": 0.8961,
+     "hit_wake_alone": 0.8997,
+     "hit_wake_lead": 0.901,
+     "hit_snr_0": 0.7543,
+     "hit_snr_10": 0.9675,
+     "hit_snr_20": 0.9878,
+     "hit_snr_5": 0.901
+    }
+   }
+  }
+ }
+}

@@ -20,3 +20,7 @@ This repository currently contains project documentation and collaboration rules
 See [AGENTS.md](AGENTS.md) for engineering and review rules and [docs/ROADMAP.md](docs/ROADMAP.md) for the active priorities.
 
 The project is distinct from, and is not endorsed by, [Orion Vision OS](https://github.com/MultiX0/orion-vision-os). Source rights remain with their respective owners. No license is implied for third-party code.
+
+## R17 source import
+
+See [provenance and build limitations](docs/R17-provenance.md), [upstream documentation](UPSTREAM_README.md), and [withheld asset manifest](docs/R17-withheld-assets.json). This branch does not contain the private build credentials or a public APK.

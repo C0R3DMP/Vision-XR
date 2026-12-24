@@ -1,0 +1,177 @@
+[
+  {
+    "path": "android/app/src/main/assets/hand_landmarker.task",
+    "sha256": "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1",
+    "bytes": 7819105
+  },
+  {
+    "path": "android/app/src/main/assets/hand_landmarker_lite.task",
+    "sha256": "cfbcc5b72c2022120ab048feb5c6d2c92cf461aa297f5a2d2ed01a6ba2a6d6bf",
+    "bytes": 4411749
+  },
+  {
+    "path": "android/app/src/main/assets/handmodels/det_r1.onnx",
+    "sha256": "14dba42929a6dc6440e51980a866a48d54379737acf9648d3a407dac48183f08",
+    "bytes": 4012980
+  },
+  {
+    "path": "android/app/src/main/assets/handmodels/lm_mp2.onnx",
+    "sha256": "98fc065fe8acf63af1b972b1ebe765664f6d2c149c17fd7f9a6efbd818958e73",
+    "bytes": 11092491
+  },
+  {
+    "path": "android/app/src/main/assets/handmodels/mask_v1_int8.onnx",
+    "sha256": "28cd545460df2d97affc098097f64a43a995852bdbece49c285247f9519eaab6",
+    "bytes": 246767
+  },
+  {
+    "path": "android/app/src/main/assets/handmodels/mask_v2w8.onnx",
+    "sha256": "3d2da1089bc0c1f48689eb4c22f7e3753c9b8cd2cb61ad15aa913b3caa471b27",
+    "bytes": 218462
+  },
+  {
+    "path": "android/app/src/main/assets/handmodels/pinch_v2.onnx",
+    "sha256": "4c6ad004617e14714c0d9326f5fce545bc67a26e44fdf6369555a3c9d6c0eab0",
+    "bytes": 180550
+  },
+  {
+    "path": "android/app/src/main/assets/selfie_multiclass_256x256.tflite",
+    "sha256": "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0",
+    "bytes": 16371837
+  },
+  {
+    "path": "android/app/src/qnn/assets/handmodels/lm_r2_int8.onnx",
+    "sha256": "7e1fde562da3fad3d1af24b8f78364708aad38988ced99ea2172f69662131845",
+    "bytes": 14298702
+  },
+  {
+    "path": "android/app/src/qnn/assets/handmodels/pinch_v4.onnx",
+    "sha256": "1ef6a2dcde55f454cca9693e864d481500bf043b4720e0168e96a960ddc636ed",
+    "bytes": 180550
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/det_cls.bin",
+    "sha256": "9a302017903eec5e0f90963f690f031f3c617809e3d658bb8108b62cfc0f1558",
+    "bytes": 8400
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/det_fixture.json",
+    "sha256": "b15170af005a2ff779fe4212de05764598b23f89d7a0a22b72a222d847d93160",
+    "bytes": 474
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/det_letterbox.png",
+    "sha256": "c04d93a072bd2a664f71f54565e771aa5d387dcccb364e2f1f4c129974826a2d",
+    "bytes": 87473
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/det_reg.bin",
+    "sha256": "70da0fe168866fcbc69455ea20591e7e365347dccd8ba4de14981d1b76325228",
+    "bytes": 33600
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/hand_640x480.png",
+    "sha256": "da1ab4442c91b5c04a8f6a128a2289a5fa8d24bf559526db9ab9a81c80ceb2da",
+    "bytes": 310633
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/lm_fixture.json",
+    "sha256": "ebeb02372f1a2f640125310097448cbfdba4699b4a0cb844f0d414a56c91c17d",
+    "bytes": 4351
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/lm_mp2_crop.png",
+    "sha256": "08ec184ba7472af85675776c3b1c939dd526c548bb3e25cb49e0d2a724c387d6",
+    "bytes": 38033
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/lm_r2_crop.png",
+    "sha256": "6bd04b3cc7e19b589efd72282e43256b66a23359cac7e1a7c2198683e63a1082",
+    "bytes": 47561
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/lm_r2_simcc_x.bin",
+    "sha256": "8569f0617e37e2c966df475678599e60bcec1bfe8358daeeebdb145d6143059f",
+    "bytes": 43008
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/lm_r2_simcc_y.bin",
+    "sha256": "7c2f3e5d4f080df904dfbd685da3dae23f7a16c159433b0e003e4ba23e592d93",
+    "bytes": 43008
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/mask_fixture.json",
+    "sha256": "486d81a1b0dc39697f377a56efc8f6fbac7c8f041b8c50ce9c88e78cf55bdbf5",
+    "bytes": 593
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/mask_input.bin",
+    "sha256": "c155a9b2e2079bab4330004d70bb606c228f3270ddff1a93d1c47b6f7e46956f",
+    "bytes": 262144
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/mask_logits_v1.bin",
+    "sha256": "f37febbbed6fa11e45a8270854a19b549ca01441a4a117a3aca499b0baedee82",
+    "bytes": 65536
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/mask_logits_v2.bin",
+    "sha256": "07b5048ea26da1967add0821ee625abb52cf9e682825ef964fe574bb4403b01e",
+    "bytes": 65536
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/pinch_fixture.json",
+    "sha256": "db7c30fd7a86d162694f0c616fae240af9c42fd8ffe1b1f4785c23736c174ee1",
+    "bytes": 1471976
+  },
+  {
+    "path": "android/app/src/test/fixtures/handmodels/summary.json",
+    "sha256": "5716089c603353395d962dade23696cc1ec636373e744b05188b7d74df13c8c7",
+    "bytes": 311
+  },
+  {
+    "path": "assets/wake/orion_wake_mo.onnx",
+    "sha256": "20413836c4d5289eaae4094c2a704c3b432fe2d55ebd7641642604203ab79b4a",
+    "bytes": 11567710
+  },
+  {
+    "path": "test/wake/fixtures/clip_1_ar.features.npy",
+    "sha256": "0e19670fc0d82f31465cabd893e475e1564dad7344924f17b07c5c92837d92bb",
+    "bytes": 4088
+  },
+  {
+    "path": "test/wake/fixtures/clip_1_ar.flac",
+    "sha256": "5458360933d5238c28c08a4c8b2c9816d6737d7579433376149a63b934d1b892",
+    "bytes": 14430
+  },
+  {
+    "path": "test/wake/fixtures/clip_2_ar.features.npy",
+    "sha256": "9f91956e5d4083bc75eb8b0148b89486a36a985743f86b4d3ce92a655396fe69",
+    "bytes": 4488
+  },
+  {
+    "path": "test/wake/fixtures/clip_2_ar.flac",
+    "sha256": "fa28c9a9cdb5d867714ef1a1c75c2c8ec7ae7a454fd5ecbe3a2cc2cc7265568f",
+    "bytes": 16276
+  },
+  {
+    "path": "test/wake/fixtures/synthetic_440_1300.features.npy",
+    "sha256": "58d4d440ddf3994a19dd87b957a0813bc871fb8950251a659c2cd9409fc14128",
+    "bytes": 8048
+  },
+  {
+    "path": "tools/hand_mask/golden/composite.png",
+    "sha256": "f7fb07d668096ff451197530d1e4fb244a7cc3f8083a492682648394f98ef68c",
+    "bytes": 47167
+  },
+  {
+    "path": "tools/hand_mask/golden/egohands_close.jpg",
+    "sha256": "ff6c420b28d7053a294385fae47720e543a00b053ad1106f06866437a00f01a7",
+    "bytes": 74037
+  },
+  {
+    "path": "tools/hand_mask/golden/egohands_close.json",
+    "sha256": "0fe0b571746ae0d3011123ba6151ff0012623d91d0fc9ace459421edf58d7ed3",
+    "bytes": 857
+  }
+]

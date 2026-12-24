@@ -1,0 +1,12 @@
+{
+  "arcore": true,
+  "sync": "frame",
+  "rollSign": 1.0,
+  "focus": "auto",
+  "aspect": "auto",
+  "maxWidth": 1920,
+  "cpuWidth": 640,
+  "output": "fit",
+  "rebaseM": 0.0,
+  "anchorModes": {}
+}

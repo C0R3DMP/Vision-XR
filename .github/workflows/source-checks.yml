@@ -1,0 +1,18 @@
+name: R17 source checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify public source boundary
+        run: python3 tools/check_source_import.py
+      - name: Native frame scheduling regression
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra android/app/src/test/cpp/latest_ready_frame_test.cc -o /tmp/latest_ready_frame_test
+          /tmp/latest_ready_frame_test

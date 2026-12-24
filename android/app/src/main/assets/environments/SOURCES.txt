@@ -1,0 +1,3 @@
+Home — Lythwood Lounge, Greg Zaal, https://polyhaven.com/a/lythwood_lounge — CC0.
+Beach — Spiaggia di Mondello, Andreas Mischok, https://polyhaven.com/a/spiaggia_di_mondello — CC0.
+Both are 360-degree equirectangular panoramas resized to 4096x2048.

@@ -1,0 +1,25 @@
+# Orion Vision OS
+
+> An Android app, written in Flutter and Kotlin, that turns a phone in a cheap VR viewer into a mixed reality headset:
+> camera passthrough to each eye, ARCore tracking, windows that stay in the room, hand input from the same camera,
+> an on-device "Orion" wake word, and a voice assistant on the wearer's own optional API keys.
+
+Start with AGENTS.md: it has the map of the code, how each part works, the commands and every rule for changes.
+
+## Docs
+
+- [AGENTS.md](https://github.com/MultiX0/orion-vision-os/blob/main/AGENTS.md): the guide for contributors and coding agents
+- [README.md](https://github.com/MultiX0/orion-vision-os/blob/main/README.md): what it is, how to install, build and use it
+- [docs/HOW_IT_WORKS.md](https://github.com/MultiX0/orion-vision-os/blob/main/docs/HOW_IT_WORKS.md): every layer, with pictures
+- [docs/MODELS.md](https://github.com/MultiX0/orion-vision-os/blob/main/docs/MODELS.md): the models, their data and numbers
+- [CONTRIBUTING.md](https://github.com/MultiX0/orion-vision-os/blob/main/CONTRIBUTING.md): how to send a change
+- [SUPPORTED_DEVICES.md](https://github.com/MultiX0/orion-vision-os/blob/main/SUPPORTED_DEVICES.md): phones with ARCore
+
+## Code
+
+- [lib/app/di.dart](https://github.com/MultiX0/orion-vision-os/blob/main/lib/app/di.dart): builds every service at start
+- [lib/core/platform/channels.dart](https://github.com/MultiX0/orion-vision-os/blob/main/lib/core/platform/channels.dart): the bridge to Kotlin
+- [packages/orion_assistant/lib/src/loop/orion_assistant.dart](https://github.com/MultiX0/orion-vision-os/blob/main/packages/orion_assistant/lib/src/loop/orion_assistant.dart): the assistant loop
+- [packages/orion_assistant/lib/src/fast/intent_router.dart](https://github.com/MultiX0/orion-vision-os/blob/main/packages/orion_assistant/lib/src/fast/intent_router.dart): on-device commands
+- [lib/core/hand_tracker.dart](https://github.com/MultiX0/orion-vision-os/blob/main/lib/core/hand_tracker.dart): hand filtering and pinch
+- [lib/app/perf_governor.dart](https://github.com/MultiX0/orion-vision-os/blob/main/lib/app/perf_governor.dart): the frame and heat budget

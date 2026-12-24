@@ -1,0 +1,16 @@
+{
+  "assistantModel": "claude-sonnet-5-5",
+  "cameraLatencyMs": 80,
+  "showHandSkeleton": true,
+  "showHud": true,
+  "hudFull": false,
+  "shizukuEnabled": false,
+  "stereo": true,
+  "wakeWordEnabled": true,
+  "cameraHfovDeg": 75.0,
+  "cameraHfovFromDevice": true,
+  "fillPassthrough": true,
+  "keyboardLanguage": "en",
+  "logVerbose": true,
+  "logFloor": "verbose"
+}
