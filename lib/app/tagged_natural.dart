@@ -168,7 +168,10 @@ final class TaggedNaturalCoordinator extends ChangeNotifier {
       if (!drained || !_owns(a) || !fence.drained(lease)) return _abort(a);
       final bridge = bridgeSession();
       if (bridge == null || bridge <= 0) return _abort(a);
-      final actual = await owner(scene.signature).timeout(const Duration(seconds: 2), onTimeout: () => null);
+      // A callback may return a covariant Future<non-null owner>. The
+      // standard TimeoutException is caught below; do not supply a null
+      // timeout callback that would be invalid for that actual Future type.
+      final actual = await owner(scene.signature).timeout(const Duration(seconds: 2));
       if (!_owns(a) || bridgeSession() != bridge || actual == null ||
           actual.cameraEpoch != scene.cameraEpoch || actual.cameraRevision != scene.cameraRevision) {
         return _abort(a);
