@@ -30,6 +30,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The native passthrough compositor. It owns
@@ -68,6 +69,13 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
 
     /** Called on the main thread when the compositor turns itself off. */
     var onAutoOff: ((String) -> Unit)? = null
+    // Separate from the legacy projection acceptance notification. This is
+    // only emitted for an exact, successful tagged Natural EGL presentation.
+    var onTaggedNaturalPresented: ((Map<String, Any>) -> Unit)? = null
+    private val taggedPresentation = TaggedNaturalPresentation()
+    private class TaggedInputOwner(val key: NativeSpatialInputGate.Freeze, val drained: () -> Boolean)
+    @Volatile private var taggedInputOwner: TaggedInputOwner? = null
+
 
     /** The passthrough's window provider is handed to ARCore while on. */
     var cameraHook: ((((Int, Int) -> Surface?)?) -> Unit)? = null
@@ -220,6 +228,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val retiringProjectionEpoch: Long = 0L,
         val environmentMode: EnvironmentMode = EnvironmentMode.CAMERA,
         val acceptedProjectionEpoch: Long = 0L,
+        val acceptedProjectionRevision: Long = 0L,
     )
 
     /** Flutter's surface height in logical px (the shaders' uUiSize.y): two eye rows and the strip. */
@@ -1123,8 +1132,113 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         return why
     }
 
+    // Only the GL thread observes latch provenance and constructs this owner.
+    private fun observedNatural(
+        session: RenderSurfaceSessions.Session, params: Params, source: HwImageSource?,
+        frames: NativeCameraProjection.Frames?, stamp: NativeCameraProjection.Stamp?, now: Long,
+    ): TaggedNaturalPresentation.Owner? {
+        if (!ownsRenderSession(session) || p !== params || debugCam != null || rec != null ||
+            source == null || source !== cam || frames == null || frames !== cameraProjection ||
+            stamp == null || !frames.isCurrent(stamp) || !ProjectionFreshness.fresh(stamp.captureNs, now)) return null
+        val basis = stamp.basis
+        if (!params.nativeCamera || params.environmentMode != EnvironmentMode.CAMERA ||
+            params.requestedProjectionEpoch != basis.epoch || params.acceptedProjectionEpoch != basis.epoch ||
+            params.acceptedProjectionRevision != basis.revision || params.retiringProjectionEpoch != 0L ||
+            committedProjectionEpoch != basis.epoch || frameProjection !== basis.projection ||
+            params.eyes.size != 2 || !params.eyeW.isFinite() || !params.eyeH.isFinite() ||
+            !params.dpr.isFinite() || params.eyeW <= 0f || params.eyeH <= 0f || params.dpr <= 0f ||
+            winW <= 0 || winH <= 0) return null
+        if (params.eyes.any { e -> !e.axisX.isFinite() || !e.axisY.isFinite() ||
+            !e.focal.isFinite() || e.focal <= 0f || e.camRect.size != 4 ||
+            e.camRect.any { !it.isFinite() } || e.camRect[2] <= 0f || e.camRect[3] <= 0f ||
+            (e.lens != null && (e.lens.size != 10 || e.lens.any { !it.isFinite() })) }) return null
+        val actualUi = ui ?: return null
+        if (!TaggedNaturalPresentation.dimensionsMatch(params.eyeW,params.eyeH,params.dpr,
+                winW,winH,actualUi.width,actualUi.height,stripPx)) return null
+        return TaggedNaturalPresentation.Owner(session, params, source, frames, basis)
+    }
+
+    // Main rechecks volatile source/params and the reserved render session;
+    // it never reads or reinterprets the actual GL latch or submits a proof.
+    private fun taggedOwnerStillCurrent(owner: TaggedNaturalPresentation.Owner,
+        stamp: NativeCameraProjection.Stamp, now: Long): Boolean =
+        state == State.ON && renderSessions.isCurrent(owner.session) &&
+            foreground.permits(owner.session.lifecycle) && gl === owner.session.owner &&
+            ui === owner.session.source && p === owner.params && cam === owner.cameraSource &&
+            cameraProjection === owner.camera && debugCam == null && rec == null && owner.valid(stamp,now)
+
+    internal fun taggedNaturalOwner(done: (Map<String, Any>?) -> Unit) {
+        val h = gl ?: run { done(null); return }
+        val finished = AtomicBoolean()
+        val timeout = Runnable { if (finished.compareAndSet(false,true)) done(null) }
+        main.postDelayed(timeout,1000L)
+        if (!h.post glQuery@{
+            if (finished.get()) return@glQuery
+            val s = renderSessions.current()
+            val params = p
+            val source = cam
+            val frames = cameraProjection
+            val stamp = latchedCameraStamp.current(frames,source)
+            val now = SystemClock.elapsedRealtimeNanos()
+            val owner = if (s != null && params != null) observedNatural(s,params,source,frames,stamp,now) else null
+            main.post {
+                if (finished.compareAndSet(false,true)) {
+                    main.removeCallbacks(timeout)
+                    done(if (owner != null && stamp != null && taggedOwnerStillCurrent(owner,stamp,SystemClock.elapsedRealtimeNanos()))
+                        mapOf("session" to owner.session.id, "cameraEpoch" to owner.basis.epoch,
+                            "cameraRevision" to owner.basis.revision, "mode" to "natural") else null)
+                }
+            }
+        }) {
+            main.removeCallbacks(timeout)
+            if (finished.compareAndSet(false,true)) done(null)
+        }
+    }
+
+    internal fun prepareTaggedNatural(sessionId: Long, generation: Long, cameraEpoch: Long,
+        revision: Long, key: NativeSpatialInputGate.Freeze, drained: () -> Boolean, done: (Boolean) -> Unit) {
+        val input = TaggedInputOwner(key,drained)
+        val h = gl ?: run { done(false); return }
+        if (!drained()) { done(false); return }
+        val finished = AtomicBoolean()
+        val deadline = SystemClock.elapsedRealtimeNanos() + GeometryPresentationGate.STARTUP_NS
+        val timeout = Runnable { if (finished.compareAndSet(false,true)) done(false) }
+        main.postDelayed(timeout,1500L)
+        if (!h.post glPrepare@{
+            if (finished.get() || SystemClock.elapsedRealtimeNanos() >= deadline) return@glPrepare
+            val s = renderSessions.current()
+            val params = p
+            val source = cam
+            val frames = cameraProjection
+            val stamp = latchedCameraStamp.current(frames,source)
+            val now = SystemClock.elapsedRealtimeNanos()
+            val owner = if (s != null && params != null) observedNatural(s,params,source,frames,stamp,now) else null
+            val request = GeometryPresentationGate.Tag(sessionId,generation,cameraEpoch,revision,
+                GeometryPresentationGate.Mode.NATURAL)
+            val prepared = !finished.get() && now < deadline && owner != null && stamp != null && drained() &&
+                taggedPresentation.prepare(owner,stamp,request,ui?.latched ?: 0L,now)
+            if (prepared) taggedInputOwner = input
+            main.post {
+                val admitted = finished.compareAndSet(false,true)
+                if (admitted) main.removeCallbacks(timeout)
+                val nowMain = SystemClock.elapsedRealtimeNanos()
+                val valid = admitted && nowMain < deadline && prepared && owner != null && stamp != null &&
+                    taggedInputOwner === input && drained() && taggedOwnerStillCurrent(owner,stamp,nowMain) &&
+                    taggedPresentation.arm(owner,request,stamp,nowMain)
+                // Superseded/late acknowledgement must not affect a newer prepare.
+                if (!valid && prepared && owner != null) taggedPresentation.invalidateExact(owner,request)
+                if (admitted) done(valid)
+            }
+        }) {
+            main.removeCallbacks(timeout)
+            if (finished.compareAndSet(false,true)) done(false)
+        }
+    }
+
     /** New parameters (the viewer, the scene): applied on the next frame. */
     fun update(params: Params) {
+        taggedInputOwner = null
+        taggedPresentation.invalidate()
         val before = p
         p = params
         if (foreground.visible() && state == State.ON && before != null && before.nativeCamera != params.nativeCamera) {
@@ -1134,6 +1248,8 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
 
     /** Back to Flutter drawing everything itself. */
     fun leave(reason: String, keepWanted: Boolean = false) {
+        taggedInputOwner = null
+        taggedPresentation.invalidate()
         if (!keepWanted) wanted = false
         cancelQueuedStart()
         debugFail = null
@@ -1506,6 +1622,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         if (fail == "throw") throw IllegalStateException("forced by spatial:ncfail throw")
         if (u != null && fail != "stall" && u.latch(uiTex)) {
             newUi = true
+            taggedPresentation.onNewLatch(u.latched)
             uiLatches++
             lastUiAt = SystemClock.elapsedRealtime()
         }
@@ -1604,6 +1721,8 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             autoOff("no valid Flutter source pose for 3 s", session.request)
             return
         }
+        val taggedMode = taggedPresentation.tagged()
+        var exactCameraPose = false
         if (hasCam && params.environmentMode.showsCamera) {
             var capture = camNs
             if (capture > newest || capture < newest - 500_000_000L) {
@@ -1611,7 +1730,10 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                 camClockFallbacks++
             }
             camCaptureNs = capture
-            if (!GyroHistory.matrixAt(capture, mT) || GyroHistory.epoch() != currentPose.epoch) return
+            exactCameraPose = taggedMode && capture == camNs && capturedStamp?.captureNs == capture &&
+                GyroHistory.matrixAtCapture(capture, mT) == currentPose.epoch
+            if ((!exactCameraPose && !GyroHistory.matrixAt(capture, mT)) ||
+                GyroHistory.epoch() != currentPose.epoch) return
             PoseMath.headFromSensor(mT, displayRotation, params.rollSign, hT)
             PoseMath.source(hT, hNow, sCam)
             camWarpMs.add((newest - capture) / 1e6)
@@ -1622,7 +1744,17 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         // Keep latching the real camera for tracking/calibration in VR, but
         // never sample its colors (including the hands' real pixels).
         val cameraVisible = params.environmentMode.showsCamera && hasCam
-        val uiVisible = u != null && u.latched > 0 && uiLegacyVisible && !uiTagged && uiGeometryGeneration == 0L && params.environmentMode.allowsUi(uiSeq)
+        val taggedInput = taggedInputOwner
+        val taggedDrain = taggedInput?.drained
+        val taggedOwner = if (taggedMode && taggedDrain?.invoke() == true)
+            observedNatural(session,params,c,owner,capturedStamp,nowNs) else null
+        val taggedDraw = if (taggedMode && taggedOwner != null && capturedStamp != null && u != null)
+            taggedPresentation.authorize(taggedOwner,capturedStamp,uiGeometryGeneration,u.latched,uiPoseNs,
+                poseValid && exactCameraPose,cameraVisible,uiTagged && uiSeq in 0L..0x7fffffL,nowNs)
+            else null
+        if (taggedMode && taggedOwner == null) taggedPresentation.invalidate()
+        val uiVisible = if (taggedMode) taggedDraw != null else
+            u != null && u.latched > 0 && uiLegacyVisible && !uiTagged && uiGeometryGeneration == 0L && params.environmentMode.allowsUi(uiSeq)
         selectEnvironment(params.environmentMode)
         var handsOn = false
         var overlayNow = false
@@ -1631,6 +1763,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                 // The overlay and world hints come from the same immutable Dart
                 // message. Expire both together before updating occlusion.
                 val freshOverlay = overlay?.takeIf {
+                    !taggedMode &&
                     GyroHistory.overlayPose(it.poseNs, nowNs, mT) == currentPose.epoch
                 }
                 if (freshOverlay != null) {
@@ -1639,7 +1772,8 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                 }
                 handsOn = prepareHands(params, hasCam, newCam, displayRotation, nowNs, cameraRevision, maskFrame, freshOverlay?.worldHints ?: emptyWorldHints)
                 // In camera mode the native mask also draws the pointer.
-                overlayNow = maskProgram > 0 && hands.tun.enabled && prepareOverlay(params, freshOverlay)
+                overlayNow = !taggedMode && maskProgram > 0 && hands.tun.enabled && prepareOverlay(params, freshOverlay)
+                if (taggedMode) overlayOn = false
             } else {
                 // In VR Dart draws its pointer/skeleton normally; it omits
                 // only the camera-based hand occluder.
@@ -1679,8 +1813,22 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         // Main can retire a session while the GPU commands are being built.
         if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch ||
             (frameProjection != null && (cameraProjection !== owner || owner?.isCurrent(capturedStamp) != true))) return
+        // A tagged ticket must describe exactly the draw that just ran.
+        // The current native input drain and session are checked before swap.
+        if (taggedDraw != null) {
+            val exactNow = SystemClock.elapsedRealtimeNanos()
+            val actual = observedNatural(session,params,c,owner,capturedStamp,exactNow)
+            if (taggedDrain?.invoke() != true || taggedInputOwner !== taggedInput ||
+                actual == null || capturedStamp == null ||
+                !taggedPresentation.canSwap(taggedDraw,actual,capturedStamp,exactNow) ||
+                GLES30.glGetError() != GLES30.GL_NO_ERROR) {
+                taggedPresentation.invalidate()
+                return
+            }
+        }
         val s0 = System.nanoTime()
         if (fail == "egl" || !EGL14.eglSwapBuffers(display, window)) {
+            if (taggedMode) taggedPresentation.invalidate()
             autoOff("eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}", session.request)
             return
         }
@@ -1689,6 +1837,29 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         composeMs.add((s0 - t0) / 1e6)
         swaps++
         if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch) return
+        if (taggedDraw != null && capturedStamp != null) {
+            val presentedNs = SystemClock.elapsedRealtimeNanos()
+            val actual = observedNatural(session,params,c,owner,capturedStamp,presentedNs)
+            if (actual != null && taggedInput != null && taggedDrain?.invoke() == true && taggedInputOwner === taggedInput) {
+                val receipt = taggedPresentation.complete(taggedDraw,actual,capturedStamp,true,presentedNs)
+                if (receipt != null) main.post {
+                    val now = SystemClock.elapsedRealtimeNanos()
+                    if (taggedInputOwner === taggedInput && taggedDrain?.invoke() == true &&
+                        GyroHistory.epoch() == currentPose.epoch && taggedOwnerStillCurrent(actual,capturedStamp,now) &&
+                        taggedPresentation.receiptCurrent(receipt,actual,now)) {
+                        val tag = receipt.draw.tag
+                        onTaggedNaturalPresented?.invoke(mapOf(
+                            "bridgeSession" to taggedInput.key.session, "inputEpoch" to taggedInput.key.epoch,
+                            "session" to tag.session, "generation" to tag.generation,
+                            "cameraEpoch" to tag.epoch, "cameraRevision" to tag.revision, "mode" to "natural",
+                            "latchOrdinal" to receipt.draw.ordinal, "captureNs" to receipt.draw.stamp.captureNs,
+                            "uiPoseNs" to receipt.draw.poseNs, "presentedNs" to receipt.presentedNs,
+                            "swapSucceeded" to true, "poseValid" to true, "cameraVisible" to true, "worldUiVisible" to true,
+                        ))
+                    }
+                }
+            } else taggedPresentation.invalidate()
+        }
         val retiring = params.retiringProjectionEpoch
         if (retiring > 0 && request == 0L && params.requestedProjectionEpoch == 0L &&
                 retiring != legacyNoticeEpoch) {

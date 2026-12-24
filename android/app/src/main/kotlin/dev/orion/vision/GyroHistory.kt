@@ -179,6 +179,28 @@ object GyroHistory {
         return historyEpoch
     }
 
+    /** Camera timestamps are raw nanoseconds, not quantized Flutter strip
+     * times. Reject history-boundary clamping and interpolation across lost
+     * sensor samples; only an actual represented capture can prove a tag. */
+    @Synchronized
+    fun matrixAtCapture(tNs: Long, out: DoubleArray): Long? {
+        if (count == 0 || tNs <= 0L) return null
+        val oldest = (head - count + N) % N
+        val newest = (head - 1 + N) % N
+        if (tNs < t[oldest] || tNs > t[newest]) return null
+        for (i in 0 until count) {
+            val index = (oldest + i) % N
+            val sample = t[index]
+            if (tNs == sample) break
+            if (tNs < sample) {
+                if (i == 0 || sample - t[(index - 1 + N) % N] > 50_000_000L) return null
+                break
+            }
+        }
+        if (!matrixAt(tNs,out) || !out.all { it.isFinite() }) return null
+        return historyEpoch
+    }
+
     @Synchronized
     fun epoch(): Long = historyEpoch
 

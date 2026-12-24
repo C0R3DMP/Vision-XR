@@ -1,8 +1,8 @@
 package dev.orion.vision;
 
 /**
- * GL-owner policy for a future tagged camera geometry handoff.
- * Pure, deliberately not wired to the active compositor. All operations must
+ * GL-owner policy for a tagged camera geometry handoff.
+ * All operations must
  * execute serially on its owner thread; the real EGL adapter must verify
  * source/loop ownership again immediately before swap and before dispatch.
  */
@@ -44,7 +44,7 @@ final class GeometryPresentationGate {
 
     private Object owner;
     private long loop, session, highestSession, highestGeneration, epoch, revision;
-    private long deadlineNs, lastOrdinal, lastCaptureNs, lastNowNs;
+    private long deadlineNs, lastOrdinal, lastCaptureNs, lastUiPoseNs, lastNowNs;
     private Tag prepared;
     private Ticket outstanding;
     private boolean presented;
@@ -58,7 +58,7 @@ final class GeometryPresentationGate {
         session = highestSession = sessionId;
         epoch = cameraEpoch;
         revision = cameraRevision;
-        lastOrdinal = lastCaptureNs = 0;
+        lastOrdinal = lastCaptureNs = lastUiPoseNs = 0;
         return true;
     }
 
@@ -68,7 +68,7 @@ final class GeometryPresentationGate {
         block();
         epoch = cameraEpoch;
         revision = cameraRevision;
-        lastCaptureNs = 0;
+        lastCaptureNs = lastUiPoseNs = 0;
         return true;
     }
 
@@ -124,9 +124,26 @@ final class GeometryPresentationGate {
         if (!succeeded) return null;
         lastOrdinal = ticket.latchOrdinal;
         lastCaptureNs = ticket.captureNs;
+        lastUiPoseNs = ticket.uiPoseNs;
         presented = true;
         deadlineNs = nowNs + WATCHDOG_NS;
         return ticket;
+    }
+
+    /** Reproject the same genuinely presented UI texture without issuing a
+     * second presentation receipt or extending its deadline. Camera color may
+     * have advanced in the same basis. The actual draw must still be eligible. */
+    boolean canRepeat(Object source, long loopTicket, Tag actualUiTag,
+                      long cameraEpoch, long cameraRevision, long latchOrdinal,
+                      long captureNs, long uiPoseNs, boolean poseValid,
+                      boolean cameraVisible, boolean worldUiVisible, long nowNs) {
+        return clock(nowNs) && ownedBy(source, loopTicket)
+                && presented && outstanding == null && beforeDeadline(nowNs)
+                && prepared != null && prepared.same(actualUiTag)
+                && cameraEpoch == epoch && cameraRevision == revision
+                && latchOrdinal == lastOrdinal && uiPoseNs == lastUiPoseNs
+                && captureNs >= lastCaptureNs && poseValid && cameraVisible && worldUiVisible
+                && fresh(captureNs, uiPoseNs, nowNs);
     }
 
     boolean expire(long nowNs) {

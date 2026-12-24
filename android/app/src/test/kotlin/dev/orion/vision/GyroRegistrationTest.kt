@@ -90,4 +90,24 @@ class GyroRegistrationTest {
             assertNull(GyroHistory.overlayPose(t, t + 5_000_000L, m))
         } finally { GyroHistory.clear() }
     }
+
+    @Test fun exactCameraCaptureRejectsFreshButUnrepresentedAndGapClampedPose() {
+        GyroHistory.clear()
+        try {
+            val owner = Any()
+            GyroHistory.beginRegistration(owner)
+            val oldest = t + 10_000_000L
+            val newest = oldest + 5_000_000L
+            assertTrue(GyroHistory.addOwned(owner,oldest,a))
+            assertTrue(GyroHistory.addOwned(owner,newest,b))
+            assertTrue(GyroHistory.matrixAt(t,m)) // legacy clamp used to falsely look exact
+            assertNull(GyroHistory.matrixAtCapture(t,m)) // fresh but before registration
+            assertNull(GyroHistory.matrixAtCapture(oldest-1,m))
+            assertNull(GyroHistory.matrixAtCapture(newest+1,m))
+            assertEquals(GyroHistory.epoch(),GyroHistory.matrixAtCapture(oldest+1,m))
+            assertTrue(GyroHistory.addOwned(owner,newest+60_000_000L,a))
+            assertNull(GyroHistory.matrixAtCapture(newest+30_000_000L,m))
+            assertEquals(GyroHistory.epoch(),GyroHistory.matrixAtCapture(newest+60_000_000L,m))
+        } finally { GyroHistory.clear() }
+    }
 }

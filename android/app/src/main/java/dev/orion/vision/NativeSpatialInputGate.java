@@ -102,6 +102,11 @@ public final class NativeSpatialInputGate {
         return isFrozen(key) && webDrained && externalDrained;
     }
 
+    synchronized Freeze drainedExact(long session, long epoch) {
+        return freeze != null && freeze.session == session && freeze.epoch == epoch
+                && drained(freeze) ? freeze : null;
+    }
+
     synchronized boolean open(Freeze key, Proof proof, long now) {
         if (!drained(key) || proof == null || !clock(now)) return false;
         final long end = proof.deadline(now);

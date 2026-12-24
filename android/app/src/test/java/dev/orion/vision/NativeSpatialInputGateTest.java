@@ -25,9 +25,13 @@ public class NativeSpatialInputGateTest {
         assertSame(key,g.freeze(g.bridgeSession,1));
         assertTrue(g.ackWeb(key));
         assertFalse(g.drained(key));
+        assertNull(g.drainedExact(g.bridgeSession,1));
         assertFalse(g.open(key,proof(1,T),T));
         assertTrue(g.ackExternal(key));
         assertTrue(g.drained(key));
+        assertSame(key,g.drainedExact(g.bridgeSession,1));
+        assertNull(g.drainedExact(g.bridgeSession,2));
+        assertNull(g.drainedExact(g.bridgeSession+1,1));
         assertFalse(g.open(key,null,T)); // no production proof
         assertNull(g.admit(tagged(g,1),T));
         assertTrue(g.open(key,proof(1,T),T));

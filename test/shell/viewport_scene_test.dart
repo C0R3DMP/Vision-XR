@@ -156,6 +156,9 @@ void main() {
     expect(wire(scene())['projectionEpoch'], '1');
     expect(wire(scene()).containsKey('acceptedProjectionEpoch'), isFalse);
     expect(wire(scene(calibration: c))['acceptedProjectionEpoch'], '1');
+    expect(wire(scene(calibration: c))['acceptedProjectionRevision'], c.revision.toString());
+    expect(wire(scene()).containsKey('acceptedProjectionRevision'), isFalse);
+    expect(wire(scene(calibration: c), retiring: 1).containsKey('acceptedProjectionRevision'), isFalse);
     expect(wire(scene(calibration: c), request: 2).containsKey('acceptedProjectionEpoch'), isFalse);
     expect(wire(scene(calibration: c), retiring: 1).containsKey('acceptedProjectionEpoch'), isFalse);
     expect(wire(scene(calibration: c), native: false).containsKey('acceptedProjectionEpoch'), isFalse);
