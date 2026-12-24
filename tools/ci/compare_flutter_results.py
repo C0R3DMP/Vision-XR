@@ -1,11 +1,12 @@
 """Compare Dart test JSONL results without waiving non-golden regressions."""
 import json
+import re
 import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 def results(filename):
-    suites, tests, errors, completed = {}, {}, {}, {}
+    suites, tests, errors, completed, prints = {}, {}, {}, {}, {}
     done = []
     for line in Path(filename).read_text().splitlines():
         if not line.strip().startswith("{"):
@@ -24,27 +25,44 @@ def results(filename):
             tests[t["id"]] = (t["suiteID"], t["name"])
         elif kind == "error":
             errors.setdefault(e["testID"], []).append(str(e["error"]))
+        elif kind == "print":
+            prints.setdefault(e["testID"], []).append(str(e["message"]))
         elif kind == "testDone":
             completed[e["testID"]] = e
         elif kind == "done":
             done.append(e)
     assert len(done) == 1, f"{filename}: no unique terminal event"
     assert done[0].get("success") is not None, f"{filename}: interrupted"
+    assert set(errors) <= set(completed), f"Uncompleted errored tests: {set(errors)-set(completed)}"
     passed, failed = set(), set()
     for tid, e in completed.items():
         if e.get("hidden") or e.get("skipped"):
             # A hidden load error is still a genuine failure.
-            assert e["result"] == "success", f"Hidden failure: {tests.get(tid)}"
+            assert e["result"] == "success" and tid not in errors, f"Hidden failure: {tests.get(tid)}"
             continue
         sid, name = tests[tid]
         identity = (suites[sid], name)
         assert identity not in passed | failed, f"Duplicate test: {identity}"
         if e["result"] == "success":
+            assert tid not in errors, f"Late error after success: {identity}"
             passed.add(identity)
         else:
             messages = errors.get(tid, [])
-            assert messages and all("golden" in m.lower() and "pixel test failed" in m.lower()
-                                    for m in messages), f"Non-golden failure: {identity}: {messages}"
+            # Flutter testWidgets often reports a generic TestFailure through
+            # the Dart error event; the actual assertion is printed in the
+            # same test's console event. Never waive the generic error alone.
+            def pixel_failure(message):
+                return bool(re.search(r'Golden ["\'][^"\'\n]+["\']:\s*Pixel test failed', message, re.I))
+            generic = (len(messages) == 1 and messages[0].startswith(
+                "Test failed. See exception logs above."))
+            is_direct = bool(messages) and all(pixel_failure(m) for m in messages)
+            console = "\n".join(prints.get(tid, []))
+            blocks = re.split(r"EXCEPTION CAUGHT BY [^\n]+", console, flags=re.I)[1:]
+            is_reported = (generic and bool(blocks)
+                           and all(pixel_failure(b) for b in blocks)
+                           and not re.search(r"multiple exceptions", console, re.I))
+            assert e["result"] == "failure" and (is_direct or is_reported), (
+                f"Non-golden failure: {identity}: {messages}\n{console[:1600]}")
             failed.add(identity)
     assert bool(done[0]["success"]) == (not failed), f"{filename}: inconsistent result"
     return passed, failed
