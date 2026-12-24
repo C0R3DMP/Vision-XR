@@ -286,6 +286,7 @@ class _MouseInputScopeState extends State<MouseInputScope> with WidgetsBindingOb
       _ledger = SpatialPointerDispatch(fence);
       OrionBinding.spatialDispatch = _ledger;
       fence.addListener(_onFence);
+      if (fence.closed) _onFence();
     }
     WidgetsBinding.instance.addObserver(this);
   }
@@ -295,15 +296,20 @@ class _MouseInputScopeState extends State<MouseInputScope> with WidgetsBindingOb
     super.didUpdateWidget(oldWidget);
     if (identical(oldWidget.inputFence, widget.inputFence)) return;
     oldWidget.inputFence?.removeListener(_onFence);
+    oldWidget.inputFence?.invalidateTagged();
     final previous = _ledger;
     if (identical(OrionBinding.spatialDispatch, previous)) OrionBinding.spatialDispatch = null;
-    if (previous != null && !previous.fence.legacy) {
-      scheduleMicrotask(previous.cancelAll);
+    if (previous != null) {
+      scheduleMicrotask(() {
+        if (mounted) router.cancel();
+        if (!previous.fence.legacy) previous.cancelAll();
+      });
     }
     final fence = widget.inputFence;
     _ledger = fence == null ? null : SpatialPointerDispatch(fence);
     OrionBinding.spatialDispatch = _ledger;
     fence?.addListener(_onFence);
+    if (fence?.closed == true) _onFence();
   }
 
   @override
@@ -322,7 +328,7 @@ class _MouseInputScopeState extends State<MouseInputScope> with WidgetsBindingOb
     final ledger = _ledger;
     if (identical(OrionBinding.spatialDispatch, ledger)) OrionBinding.spatialDispatch = null;
     router.dispose();
-    if (ledger != null && !ledger.fence.legacy) scheduleMicrotask(ledger.cancelAll);
+    if (ledger != null && !ledger.fence.legacy) scheduleMicrotask(() => ledger.cancelAll());
     super.dispose();
   }
 

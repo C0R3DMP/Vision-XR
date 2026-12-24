@@ -39,6 +39,7 @@ final class SpatialInputFence extends ChangeNotifier {
 
   bool get legacy => _legacy;
   bool get closed => !_open || _disposed;
+  bool get disposed => _disposed;
   SpatialInputLease get lease => _lease;
 
   /// Close synchronously, then ask participants to cancel and drain. The

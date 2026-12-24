@@ -291,6 +291,7 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
             final eyeSize = stereo ? Size(full.width / 2, nativeLayout ? screen.height : full.height) : full;
             rt.windows.eyeSize = eyeSize;
             return MouseInputScope(
+              key: ObjectKey(rt.spatialInputFence),
               hub: rt.hub, registry: rt.registry, inputFence: rt.spatialInputFence,
               scene: () => rt.sceneFor(eyeSize), nativeLayout: nativeLayout,
               child: (mouse) => TouchRemap(

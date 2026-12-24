@@ -2,6 +2,12 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:orion_vision/core/geometry_transaction.dart';
+import 'package:orion_vision/core/input.dart';
+import 'package:orion_vision/core/viewer.dart';
+import 'package:orion_vision/core/window_manager.dart';
+import 'package:orion_vision/shell/mouse_input.dart';
+import 'package:orion_vision/shell/scene.dart';
+import 'package:orion_vision/shell/touch_remap.dart';
 import 'package:orion_vision/core/spatial_input_fence.dart';
 import 'package:orion_vision/shell/spatial_pointer_dispatch.dart';
 
@@ -56,6 +62,7 @@ void main() {
     g.dispatch.route(const PointerDownEvent(pointer: 124, device: 9, position: pos), send);
     g.dispatch.route(const PointerUpEvent(pointer: 124, device: 9, position: pos), send);
     expect(taps, 1);
+    g.fence.dispose();
   });
 
   test('reentrant right-eye cancellation only cancels each forwarded pointer once', () {
@@ -82,6 +89,63 @@ void main() {
     expect(observed.whereType<PointerUpEvent>(), isEmpty);
   });
 
+  testWidgets('real TouchRemap pointer-only cancel keeps synthetic device identity', (tester) async {
+    final g = Gate();
+    addTearDown(g.fence.dispose);
+    final observed = <PointerEvent>[];
+    final send = GestureBinding.instance.handlePointerEvent;
+    final lease = g.fence.beginFreeze()!;
+    g.reopen(lease);
+    await tester.pumpWidget(MaterialApp(home: TouchRemap(
+      eyeWidth: 400, dispatch: (event) => g.dispatch.route(event, send),
+      child: Row(children: [
+        Expanded(child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: observed.add, onPointerCancel: observed.add, onPointerUp: observed.add,
+          child: const SizedBox.expand(),
+        )),
+        const Expanded(child: SizedBox.expand()),
+      ]),
+    )));
+    g.dispatch.route(const PointerDownEvent(pointer: 4, device: 7, position: Offset(450, 200)), send);
+    expect(observed.whereType<PointerDownEvent>().single.device, 9107);
+    expect(g.dispatch.activeContacts, 2);
+    g.dispatch.route(const PointerCancelEvent(pointer: 4), send);
+    expect(observed.whereType<PointerCancelEvent>().single.device, 9107);
+    expect(g.dispatch.activeContacts, 0);
+    expect(observed.whereType<PointerUpEvent>(), isEmpty);
+    g.fence.dispose();
+  });
+
+  test('real mouse pointer-only cancellation releases router owner', () {
+    final g = Gate();
+    final hub = InputHub();
+    final scene = SceneGeometry(
+      eyeSize: const Size(400, 300), viewer: ViewerProfile.g10,
+      screen: ScreenGeometry.s22Ultra, stereo: true,
+      cameraAspect: 16/9, cameraHfovDeg: 75, fillPassthrough: false,
+      lensCorrection: false,
+    );
+    final router = MouseInputRouter(hub: hub, registry: RegionRegistry(),
+      scene: () => scene, nativeLayout: () => false);
+    addTearDown(() { router.dispose(); hub.dispose(); g.fence.dispose(); });
+    g.reopen(g.fence.beginFreeze()!);
+    final observed = <PointerEvent>[];
+    void route(PointerEvent e) => g.dispatch.route(e, observed.add, mouse: router.route);
+    route(const PointerDownEvent(pointer: 44, device: 7, kind: PointerDeviceKind.mouse,
+      buttons: kPrimaryMouseButton, position: Offset(200, 100)));
+    expect(hub.mouseActive.value, isTrue);
+    route(const PointerCancelEvent(pointer: 44));
+    expect(hub.mouseActive.value, isFalse);
+    expect(g.dispatch.activeContacts, 0);
+    expect(observed.whereType<PointerCancelEvent>(), hasLength(1));
+    route(const PointerDownEvent(pointer: 45, device: 7, kind: PointerDeviceKind.mouse,
+      buttons: kPrimaryMouseButton, position: Offset(200, 100)));
+    route(const PointerUpEvent(pointer: 45, device: 7, kind: PointerDeviceKind.mouse,
+      position: Offset(200, 100)));
+    expect(observed.whereType<PointerUpEvent>().single.pointer, 45);
+  });
+
   test('drain is deferred and cannot acknowledge a superseded lease', () async {
     final g = Gate();
     addTearDown(g.fence.dispose);
@@ -94,6 +158,32 @@ void main() {
     expect(await done, isFalse);
     expect(await g.dispatch.drain(second, cancelMouse: () {}), isTrue);
     expect(seen.whereType<PointerCancelEvent>(), hasLength(1));
+  });
+
+  test('reentrant supersession does not let the old drain cancel replacement contacts', () async {
+    final g = Gate();
+    addTearDown(g.fence.dispose);
+    final observed = <PointerEvent>[];
+    final first = g.fence.beginFreeze()!;
+    g.reopen(first);
+    void send(PointerEvent e) {
+      observed.add(e);
+      if (e is PointerCancelEvent && e.pointer == 1) {
+        final later = g.fence.beginFreeze()!;
+        // Complete the new drain before reopening in this synthetic case.
+        g.dispatch.cancelAll(owner: later);
+        g.reopen(later);
+        g.dispatch.route(const PointerDownEvent(pointer: 2, device: 7), observed.add);
+      }
+    }
+    g.dispatch.route(const PointerDownEvent(pointer: 1, device: 7), send);
+    g.dispatch.route(const PointerDownEvent(pointer: 2, device: 7), observed.add);
+    final old = g.fence.beginFreeze()!;
+    expect(await g.dispatch.drain(old, cancelMouse: () {}), isFalse);
+    expect(g.dispatch.activeContacts, 1);
+    expect(observed.whereType<PointerCancelEvent>().where((e) => e.pointer == 2), hasLength(1));
+    g.dispatch.route(const PointerUpEvent(pointer: 2, device: 7), observed.add);
+    expect(observed.whereType<PointerUpEvent>().single.pointer, 2);
   });
 
   test('mouse router bypass cannot forward while closed; old continuation rejected before routing', () {

@@ -12,7 +12,10 @@ an UP: the ledger tracks right-eye replay and mouse-router output as well as
 direct pointers, and checks ownership before cancelling each one. A fresh
 contact must begin in the new lease; late movement/up from an old contact
 does not reach hit testing. Reused pointer IDs also require a non-regressing
-timestamp for movement/up. Mouse and raw-touch cancellation remain possible.
+timestamp for movement/up. Mouse and raw-touch cancellation remain possible. Framework pointer-only
+CANCEL is normalized to stored device/kind/position before remapping.
+Drain ownership is rechecked after reentrant callbacks; contact identity
+prevents an old drain from cancelling a replacement with a reused ID.
 A same-device CANCEL is allowed to abort a contact even without a timestamp.
 
 The fence does not open unless Flutter, WebView and external drains are
