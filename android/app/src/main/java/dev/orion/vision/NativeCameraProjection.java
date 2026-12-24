@@ -1,6 +1,7 @@
 package dev.orion.vision;
 
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 
 /**
  * Receiver-side angular projection for a producer that has already applied
@@ -74,30 +75,122 @@ public final class NativeCameraProjection {
      * One producer/consumer pair per Activity. A generation number prevents a
      * previous output surface from publishing after teardown or transition.
      */
+    /** One validated producer basis per epoch in the current wire protocol.
+     * A changed basis must retire the epoch, not invent a per-frame revision.
+     */
+    public static final class Basis {
+        public final long epoch, revision;
+        public final NativeCameraProjection projection;
+        public final int rotation, width, height;
+        public final String cameraId;
+        private Basis(long epoch, NativeCameraProjection projection,
+                      int rotation, int width, int height, String cameraId) {
+            this.epoch = epoch;
+            this.revision = 1L; // first and only basis in this epoch
+            this.projection = projection;
+            this.rotation = rotation;
+            this.width = width;
+            this.height = height;
+            this.cameraId = cameraId;
+        }
+    }
+
+    public static final class Stamp {
+        public final Basis basis;
+        public final long captureNs;
+        // Written/read only under the owning Frames monitor.
+        private boolean discarded;
+        private Stamp(Basis basis, long captureNs) {
+            this.basis = basis;
+            this.captureNs = captureNs;
+        }
+    }
+
     public static final class Frames {
-        private final LinkedHashMap<Long, NativeCameraProjection> entries = new LinkedHashMap<>();
+        private final LinkedHashMap<Long, Stamp> entries = new LinkedHashMap<>();
+        // Keep recently submitted timestamps across reset. A delayed old
+        // buffer must not be attributed to a new basis with the same timestamp.
+        private final LinkedHashSet<Long> recentlySubmitted = new LinkedHashSet<>();
         private long generation;
+        private long newestSubmitted;
+        private Basis basis;
 
         public synchronized long reset() {
             entries.clear();
+            newestSubmitted = 0L;
+            basis = null;
             return ++generation;
+        }
+        /** A vendor update from a now-retired generation must not mint a
+         * fresh epoch after pause/stop reset the producer.
+         */
+        public synchronized long resetIfCurrent(long expected) {
+            return expected > 0 && expected == generation ? reset() : 0L;
         }
         public synchronized long generation() {
             return generation;
         }
-        public synchronized void publish(long epoch, long timestamp, NativeCameraProjection p) {
-            if (epoch != generation || timestamp <= 0 || p == null) return;
-            entries.put(timestamp, p);
+        public synchronized Basis bind(long epoch, NativeCameraProjection projection,
+                                       int rotation, int width, int height, String cameraId) {
+            if (epoch <= 0 || epoch != generation || basis != null || projection == null
+                    || rotation < 0 || rotation > 3 || width <= 0 || height <= 0) return null;
+            basis = new Basis(epoch, projection, rotation, width, height, cameraId);
+            return basis;
+        }
+        public synchronized boolean isCurrentBasis(Basis candidate) {
+            return candidate != null && candidate == basis && candidate.epoch == generation;
+        }
+
+        public synchronized Stamp publish(Basis candidate, long timestamp) {
+            if (!isCurrentBasis(candidate) || timestamp <= newestSubmitted
+                    || !recentlySubmitted.add(timestamp)) return null;
+            newestSubmitted = timestamp;
+            if (recentlySubmitted.size() > 128) recentlySubmitted.remove(recentlySubmitted.iterator().next());
+            Stamp stamp = new Stamp(candidate, timestamp);
+            entries.put(timestamp, stamp);
             if (entries.size() > 16) entries.remove(entries.keySet().iterator().next());
+            return stamp;
         }
-        public synchronized long epochOf(long timestamp, NativeCameraProjection projection) {
-            return projection != null && entries.get(timestamp) == projection ? generation : 0L;
-        }
-        public synchronized NativeCameraProjection find(long timestamp) {
+        public synchronized Stamp findStamp(long timestamp) {
             return entries.get(timestamp);
         }
-        public synchronized void discard(long epoch, long timestamp) {
-            if (epoch == generation) entries.remove(timestamp);
+        public synchronized boolean isCurrent(Stamp stamp) {
+            // The lookup window exists to resolve newly latched buffers, not
+            // to retire already resolved immutable stamps. Discard and basis
+            // reset explicitly revoke provenance; age is checked by the caller.
+            return stamp != null && isCurrentBasis(stamp.basis) && !stamp.discarded;
+        }
+        public synchronized void discard(Stamp stamp) {
+            if (isCurrent(stamp)) {
+                stamp.discarded = true;
+                if (entries.get(stamp.captureNs) == stamp) entries.remove(stamp.captureNs);
+            }
+        }
+    }
+
+    /** GL-owner-only snapshot: resolve only when an actual buffer latches,
+     * never re-resolve the timestamp of an unchanged latched texture.
+     */
+    public static final class Latched {
+        private Frames owner;
+        private Object source;
+        private Stamp stamp;
+
+        public void capture(Frames owner, Object source, long captureNs) {
+            clear();
+            if (owner == null || source == null || captureNs <= 0) return;
+            this.owner = owner;
+            this.source = source;
+            this.stamp = owner.findStamp(captureNs);
+        }
+        public Stamp current(Frames actualOwner, Object actualSource) {
+            return owner != null && owner == actualOwner && source == actualSource
+                    && owner.isCurrent(stamp) ? stamp : null;
+        }
+        public void clear() {
+            owner = null;
+            source = null;
+            stamp = null;
         }
     }
 }

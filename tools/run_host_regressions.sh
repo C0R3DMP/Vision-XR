@@ -10,7 +10,20 @@ base=https://repo.maven.apache.org/maven2
 fetch() {
   local path="$1" sha="$2" file="$cache/${1##*/}"
   if [[ ! -f "$file" ]]; then
-    curl -fsSL --retry 2 --max-time 120 "$base/$path" -o "$file"
+    # Both endpoints serve Maven Central. Only accept the same pinned bytes.
+    local tmp
+    tmp="$(mktemp "$cache/.download.XXXXXX")"
+    if ! curl -fsSL --retry 2 --max-time 120 "$base/$path" -o "$tmp"; then
+      if ! curl -fsSL --retry 2 --max-time 120 "https://repo1.maven.org/maven2/$path" -o "$tmp"; then
+        rm -f "$tmp"
+        return 1
+      fi
+    fi
+    if ! printf '%s  %s\n' "$sha" "$tmp" | sha256sum -c -; then
+      rm -f "$tmp"
+      return 1
+    fi
+    mv -f "$tmp" "$file"
   fi
   printf '%s  %s\n' "$sha" "$file" | sha256sum -c -
 }
@@ -31,11 +44,11 @@ test=android/app/src/test
 javac_cmd=(java --module jdk.compiler/com.sun.tools.javac.Main)
 mkdir "$work/java"
 "${javac_cmd[@]}" -cp "$junit_cp" -d "$work/java" \
-  "$main/java/dev/orion/vision"/{ProjectionFreshness,CompositorForeground,HeadSensorGate,SustainedFrameCadence,HiddenCameraCadence,ArUpdateRetry,GeometryPresentationGate,GeometryStrip,RenderSurfaceSessions,NativeSpatialInputGate}.java \
-  "$test/java/dev/orion/vision"/{ProjectionFreshnessTest,CompositorForegroundTest,HeadSensorGateTest,SustainedFrameCadenceTest,ArUpdateRetryTest,GeometryPresentationGateTest,GeometryStripTest,RenderSurfaceSessionsTest,NativeSpatialInputGateTest}.java
+  "$main/java/dev/orion/vision"/{ProjectionFreshness,CompositorForeground,HeadSensorGate,SustainedFrameCadence,HiddenCameraCadence,ArUpdateRetry,GeometryPresentationGate,GeometryStrip,RenderSurfaceSessions,NativeCameraProjection,ViewportHandMap,CalibratedHandFeed,NativeSpatialInputGate}.java \
+  "$test/java/dev/orion/vision"/{ProjectionFreshnessTest,CompositorForegroundTest,HeadSensorGateTest,SustainedFrameCadenceTest,ArUpdateRetryTest,GeometryPresentationGateTest,GeometryStripTest,RenderSurfaceSessionsTest,NativeCameraProjectionStampTest,CalibratedHandRevisionTest,NativeSpatialInputGateTest}.java
 java -cp "$work/java:$junit_cp" org.junit.runner.JUnitCore \
   dev.orion.vision.ProjectionFreshnessTest dev.orion.vision.CompositorForegroundTest \
-  dev.orion.vision.HeadSensorGateTest dev.orion.vision.SustainedFrameCadenceTest dev.orion.vision.ArUpdateRetryTest dev.orion.vision.GeometryPresentationGateTest dev.orion.vision.GeometryStripTest dev.orion.vision.RenderSurfaceSessionsTest dev.orion.vision.NativeSpatialInputGateTest
+  dev.orion.vision.HeadSensorGateTest dev.orion.vision.SustainedFrameCadenceTest dev.orion.vision.ArUpdateRetryTest dev.orion.vision.GeometryPresentationGateTest dev.orion.vision.GeometryStripTest dev.orion.vision.RenderSurfaceSessionsTest dev.orion.vision.NativeCameraProjectionStampTest dev.orion.vision.CalibratedHandRevisionTest dev.orion.vision.NativeSpatialInputGateTest
 java -cp "$compiler_cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect \
   -classpath "$cache/kotlin-stdlib-2.3.20.jar:$junit_cp:$cache/annotations-13.0.jar" \
   -d "$work/pose-tests.jar" "$main/kotlin/dev/orion/vision"/{GyroHistory,PoseMath,UiSourcePose,WebMicrophoneGate}.kt \

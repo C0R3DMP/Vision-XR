@@ -127,12 +127,12 @@ class MainActivity : FlutterActivity() {
         compositor.onLegacyViewportPresented = { epoch ->
             compositorChannel.invokeMethod("legacyViewportPresented", mapOf("epoch" to epoch.toString()))
         }
-        compositor.onProjectionPresented = { epoch, capture ->
+        compositor.onProjectionPresented = { stamp ->
             compositorChannel.invokeMethod("projectionPresented", mapOf(
                 "source" to "arcore-rear-upright",
-                "epoch" to epoch.toString(),
-                "revision" to "1",
-                "captureNs" to capture.toString(),
+                "epoch" to stamp.basis.epoch.toString(),
+                "revision" to stamp.basis.revision.toString(),
+                "captureNs" to stamp.captureNs.toString(),
             ))
         }
         compositor.onAutoOff = { reason -> compositorChannel.invokeMethod("autoOff", mapOf("reason" to reason)) }
