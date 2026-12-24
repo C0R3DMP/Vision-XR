@@ -429,6 +429,11 @@ class NativeCompositorClient extends ChangeNotifier {
     int requestedProjectionEpoch = 0,
     int retiringProjectionEpoch = 0,
   }) {
+    // The experimental geometry must not be presented until the native
+    // renderer and input share the same accepted geometry generation.
+    if (scene.cameraFrustum) {
+      throw StateError('camera frustum presentation is not yet wired');
+    }
     double r3(double v) => (v * 1000).round() / 1000;
     Map<String, Object?> eye(bool left) {
       final e = scene.eye(left);
