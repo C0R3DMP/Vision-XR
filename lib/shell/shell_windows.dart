@@ -33,7 +33,10 @@ abstract final class ShellWindows {
   static Size get environmentsNominal => environmentsTexture / 2;
 
   static WindowSpec settings(OrionRuntime rt) {
-    HeadsetFit.register(rt.viewer, () => rt.scene, report: () async {
+    HeadsetFit.register(rt.viewer, () => rt.scene,
+      nativeCamera: () => rt.compositor.active && rt.compositor.nativeCamera &&
+          !rt.compositor.debugCameraOn && rt.settings.cameraVisible,
+      report: () async {
       // Reuse the startup list. Calling arConfigs here can create a session.
       final ids = rt.rearArIds;
       final cameras = await CameraChannel.cameras();

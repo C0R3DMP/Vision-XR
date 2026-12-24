@@ -26,14 +26,16 @@ abstract final class HeadsetFit {
   static const String label = 'Headset fit';
 
   /// Adds the section to Settings (once).
-  static void register(ViewerSettings viewer, SceneGeometry? Function() scene, {Future<List<String>> Function()? report}) => SettingsPanel.register(
+  static void register(ViewerSettings viewer, SceneGeometry? Function() scene, {
+    Future<List<String>> Function()? report, bool Function()? nativeCamera,
+  }) => SettingsPanel.register(
         SettingsSection(
           label: label,
           icon: GlassIcons.resize,
           color: const Color(0xFFFF9F0A),
           build: (context, r) => [
             if (report != null) _ViewReport(r, report),
-            ...cards(r, viewer, scene),
+            ...cards(r, viewer, scene,nativeCamera:nativeCamera?.call() ?? false),
           ],
         ),
       );
@@ -43,7 +45,8 @@ abstract final class HeadsetFit {
   }
 
   /// The section's cards on the Settings rows.
-  static List<Widget> cards(SettingsRows r, ViewerSettings v, SceneGeometry? Function() scene) {
+  static List<Widget> cards(SettingsRows r, ViewerSettings v, SceneGeometry? Function() scene,
+      {bool nativeCamera=false}) {
     final p = v.profile;
     void set(String key, double value) {
       final q = v.profile.withValue(key, value);
@@ -119,7 +122,7 @@ abstract final class HeadsetFit {
         r.info('Now', detail: _numbers(current)),
         if (current != null && current.stereo)
           for (final left in [true, false])
-            r.info(left ? 'Left eye estimate' : 'Right eye estimate', detail: _coverage(current, left)),
+            r.info(left ? 'Left eye estimate' : 'Right eye estimate', detail: _coverage(current, left,nativeCamera:nativeCamera)),
         r.button('The viewer\'s own figures', 'Reset', () {
           final visible = v.profile.visibleWidthM;
           v.reset();
@@ -132,7 +135,7 @@ abstract final class HeadsetFit {
 
   // Static projection only. Sample the configured lens pass before testing
   // camera coverage. This ignores late rotation, overlays and frame content.
-  static String _coverage(SceneGeometry s, bool left) {
+  static String _coverage(SceneGeometry s, bool left,{required bool nativeCamera}) {
     const n = 64;
     final eye = Offset.zero & s.eyeSize;
     final band = s.band(left);
@@ -140,19 +143,26 @@ abstract final class HeadsetFit {
     final camera = s.cameraRect(left);
     var clipped = 0;
     var uncovered = 0;
+    var recovered = 0;
     for (var y = 0; y < n; y++) {
       for (var x = 0; x < n; x++) {
         final p = Offset((x + 0.5) * eye.width / n, (y + 0.5) * eye.height / n);
         final source = warp?.sourceFor(p) ?? p;
-        if (!band.contains(p) || !eye.contains(source)) {
+        final outsideUi = !eye.contains(source);
+        if (!band.contains(p) || (!nativeCamera && outsideUi)) {
           clipped++;
         } else if (!camera.contains(source)) {
           uncovered++;
+        } else if (nativeCamera && outsideUi) {
+          // R33 samples these real camera rays; they were previously
+          // incorrectly attributed to the lens/UI crop. Static estimate only.
+          recovered++;
         }
       }
     }
     String pct(int count) => '${(100 * count / (n * n)).round()}%';
-    return 'Camera ${pct(n * n - clipped - uncovered)} · Lens crop ${pct(clipped)} · Camera gap ${pct(uncovered)}';
+    final base = 'Camera ${pct(n * n - clipped - uncovered)} · Lens crop ${pct(clipped)} · Camera gap ${pct(uncovered)}';
+    return nativeCamera ? '$base · Old UI crop recovered ${pct(recovered)} (static)' : base;
   }
 
   static String _numbers(SceneGeometry? s) {

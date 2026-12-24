@@ -163,6 +163,47 @@ class OrionRuntime {
   }
 
   int? _nativeBridgeSession;
+  int? _trialBridge;
+  bool _trialUsed = false;
+
+  /// Explicit internal QA entry only. No persisted toggle, launch call,
+  /// user-facing control or adb command activates this trial.
+  Future<bool> beginTaggedNaturalTrialForTesting() async {
+    if (_runtimeDisposed || _trialUsed || !taggedNatural.canBegin || !spatialInputFence.legacy) {
+      return false;
+    }
+    _trialUsed = true;
+    try {
+      final bridge = await NativeSpatialInputChannel.session().timeout(const Duration(seconds:2));
+      if (_runtimeDisposed || bridge == null || !taggedNatural.canBegin) return false;
+      _trialBridge = bridge;
+      _nativeBridgeSession = bridge;
+      // A failed or timed-out ACK may still mean native armed; retire
+      // that exact bridge and never retry on this Activity.
+      if (!await NativeSpatialInputChannel.armTrial(bridge).timeout(const Duration(seconds:2)) ||
+          _runtimeDisposed || !taggedNatural.canBegin) {
+        _endTaggedNaturalTrial();
+        return false;
+      }
+      final prepared = await taggedNatural.begin();
+      if (!prepared) _endTaggedNaturalTrial();
+      return prepared;
+    } catch (_) {
+      _endTaggedNaturalTrial();
+      return false;
+    }
+  }
+
+  void _endTaggedNaturalTrial() {
+    final bridge = _trialBridge;
+    if (bridge == null) return;
+    _trialBridge = null;
+    // Schedule platform work (an abort can occur within the shell build).
+    scheduleMicrotask(() {
+      unawaited(NativeSpatialInputChannel.endTrial(bridge)
+          .then<void>((_) {}, onError:(Object _,StackTrace _) {}));
+    });
+  }
   // Deliberately dormant: the full app has no call to begin until native
   // proof-bound thaw/refresh and all presentation gates are implemented.
   late final TaggedNaturalCoordinator taggedNatural = TaggedNaturalCoordinator(
@@ -183,6 +224,7 @@ class OrionRuntime {
     },
     owner: compositor.taggedNaturalOwner, prepare: compositor.prepareTaggedNatural,
     admitNative: NativeSpatialInputChannel.admitTagged,
+    onAbort: _endTaggedNaturalTrial,
     presentedScene: (tag) { presentedInputSceneTag = tag; },
   );
 
@@ -1251,6 +1293,7 @@ class OrionRuntime {
 
   void dispose() {
     _runtimeDisposed = true;
+    _endTaggedNaturalTrial();
     fakeHands?.stop();
     compositor.onTaggedNaturalReceipt = null;
     NativeSpatialInputChannel.onTaggedRetired(null);
