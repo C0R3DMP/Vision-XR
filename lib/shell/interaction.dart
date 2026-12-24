@@ -154,7 +154,7 @@ class WindowInteraction implements RegionPointerHandler {
         if (kind == WindowRegionKind.content) {
           _contentDown = true;
           _lastContent = _normalised(e, regionSize);
-          windows.contentTouch(windowId, 'down', _lastContent, ownerLease: _contactLease, contactToken: _contactToken);
+          _sendContent(windowId, 'down', _lastContent);
         } else if (kind == WindowRegionKind.field) {
           hub.focusedText.value = TextTarget(windowId: 'shell', kind: TextTargetKind.flutterField, secure: false, placeholder: tag);
           hub.keyboardHost?.showKeyboard(hub.focusedText.value!);
@@ -179,7 +179,7 @@ class WindowInteraction implements RegionPointerHandler {
           case WindowRegionKind.content:
             if (_contentDown) {
               _lastContent = _normalised(e, regionSize);
-              windows.contentTouch(windowId, 'move', _lastContent, ownerLease: _contactLease, contactToken: _contactToken);
+              _sendContent(windowId, 'move', _lastContent);
             }
           default:
             break;
@@ -193,7 +193,7 @@ class WindowInteraction implements RegionPointerHandler {
           return;
         }
         if (_kind == WindowRegionKind.content && _contentDown) {
-          windows.contentTouch(windowId, 'up', _normalised(e, regionSize), moved: _moved, ownerLease: _contactLease, contactToken: _contactToken);
+          _sendContent(windowId, 'up', _normalised(e, regionSize), moved: _moved);
         } else if (_kind == WindowRegionKind.close && !_moved) {
           windows.close(windowId);
         }
@@ -306,6 +306,19 @@ class WindowInteraction implements RegionPointerHandler {
   /// Reset local ownership before the async raw CANCEL, including after
   /// the originating region widget is gone. Await an already-started
   /// cancellation as part of the Flutter barrier.
+  void _sendContent(String id,String action,Offset position,{bool moved=false}) {
+    final lease = _contactLease, token = _contactToken;
+    unawaited(windows.contentTouch(id,action,position,moved:moved,ownerLease:lease,contactToken:token)
+        .then<void>((_) {},onError:(Object _,StackTrace _) {
+          // Native retirement can win a race with a fire-and-forget pointer
+          // event. Retire only this still-current lease, never a newer one.
+          final fence = inputFence;
+          if (fence != null && !fence.legacy && !fence.closed && identical(fence.lease,lease)) {
+            fence.beginFreeze();
+          }
+        }));
+  }
+
   Future<bool> cancelActive() async {
     final id = _windowId;
     final point = _lastContent;

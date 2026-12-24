@@ -2,6 +2,8 @@ package dev.orion.vision;
 
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Shared WebView/external input fence, independent of an EGL render owner.
@@ -26,6 +28,15 @@ public final class NativeSpatialInputGate {
         private Permit(Freeze freeze, Proof tag) { this.freeze = freeze; this.tag = tag; }
         boolean legacy() { return freeze == null; }
     }
+    /** Exact synchronous input-dispatch reservation. Admission linearizes
+     * under the gate; Android callbacks execute outside the monitor. Old
+     * reservations survive freeze/retirement until their owner finishes. */
+    static final class Dispatch {
+        private final NativeSpatialInputGate gate;
+        private boolean finished;
+        private Dispatch(NativeSpatialInputGate gate) { this.gate=gate; }
+    }
+
     /** Construct only from an actual compositor swap receipt, not channel args. */
     public static final class Proof {
         final long renderSession, generation, cameraEpoch, revision, ordinal;
@@ -39,6 +50,15 @@ public final class NativeSpatialInputGate {
             this.cameraEpoch=cameraEpoch; this.revision=revision; this.ordinal=ordinal;
             this.captureNs=captureNs; this.uiPoseNs=uiPoseNs; this.presentedNs=presentedNs;
             this.visible=visible;
+        }
+        boolean sameTag(GeometryPresentationGate.Tag tag) {
+            return tag != null && tag.mode == GeometryPresentationGate.Mode.NATURAL
+                    && renderSession == tag.session && generation == tag.generation
+                    && cameraEpoch == tag.epoch && revision == tag.revision;
+        }
+        boolean sameReceipt(Proof other) {
+            return sameTag(other) && ordinal == other.ordinal && captureNs == other.captureNs
+                    && uiPoseNs == other.uiPoseNs && presentedNs == other.presentedNs && visible == other.visible;
         }
         boolean sameTag(Proof other) {
             return other!=null && renderSession==other.renderSession && generation==other.generation
@@ -56,6 +76,17 @@ public final class NativeSpatialInputGate {
         }
     }
 
+    /** Exact native admission acknowledgement. Deadline comes from the proof,
+     * not from an untrusted channel request. */
+    static final class OpenAck {
+        final Permit permit;
+        final Proof proof;
+        final long deadlineNs;
+        private OpenAck(Permit permit, Proof proof, long deadlineNs) {
+            this.permit=permit; this.proof=proof; this.deadlineNs=deadlineNs;
+        }
+    }
+
     private enum State { LEGACY, FROZEN, OPEN, RETIRED, DISPOSED }
     private State state = State.LEGACY;
     private Freeze freeze;
@@ -64,6 +95,21 @@ public final class NativeSpatialInputGate {
     private Proof latest;
     private boolean webDrained, externalDrained;
     private long highestEpoch, deadlineNs, lastNowNs;
+    private BooleanSupplier renderValidity;
+    private int dispatches;
+    private final LongSupplier nativeClock;
+
+    public NativeSpatialInputGate() { this(null); }
+    /** Production supplies SystemClock.elapsedRealtimeNanos. Reading it
+     * inside the gate avoids reordered pre-sampled cross-thread timestamps.
+     * Host tests may retain the explicit-time deterministic API. */
+    public NativeSpatialInputGate(LongSupplier nativeClock) { this.nativeClock=nativeClock; }
+
+    private long nowInsideLock(long fallback) {
+        if (nativeClock == null) return fallback;
+        try { return nativeClock.getAsLong(); }
+        catch (RuntimeException e) { return 0L; }
+    }
 
     static Long exactPositive(Object value) {
         if (!(value instanceof Integer) && !(value instanceof Long)) return null;
@@ -79,6 +125,7 @@ public final class NativeSpatialInputGate {
         if (epoch == highestEpoch) return state == State.FROZEN ? freeze : null;
         highestEpoch = epoch;
         permit = null; retiredPermit = null; latest = null; deadlineNs = 0; webDrained = externalDrained = false;
+        renderValidity = null;
         freeze = new Freeze(session, epoch);
         state = State.FROZEN;
         return freeze;
@@ -89,7 +136,7 @@ public final class NativeSpatialInputGate {
     }
 
     synchronized boolean ackWeb(Freeze key) {
-        if (!isFrozen(key)) return false;
+        if (!isFrozen(key) || !dispatchIdle()) return false;
         webDrained = true;
         return true;
     }
@@ -99,7 +146,7 @@ public final class NativeSpatialInputGate {
         return true;
     }
     synchronized boolean drained(Freeze key) {
-        return isFrozen(key) && webDrained && externalDrained;
+        return isFrozen(key) && webDrained && externalDrained && dispatchIdle() && ownerValid();
     }
 
     synchronized Freeze drainedExact(long session, long epoch) {
@@ -107,8 +154,49 @@ public final class NativeSpatialInputGate {
                 && drained(freeze) ? freeze : null;
     }
 
+    /** Bind one immutable owner predicate to one still-frozen key.
+     * Predicate must be nonblocking and must not call presentation/gate
+     * methods (the gate holds its monitor during the check). */
+    synchronized boolean bindRenderValidity(Freeze key, BooleanSupplier check) {
+        if (!isFrozen(key) || check == null || renderValidity != null) return false;
+        renderValidity = check;
+        return ownerValid();
+    }
+
+    private boolean ownerValid() {
+        if (renderValidity == null) return true;
+        boolean valid;
+        try { valid = renderValidity.getAsBoolean(); }
+        catch (RuntimeException e) { valid = false; }
+        if (!valid) retireTagged();
+        return valid;
+    }
+
+    /** Prepare still requires drained(key); continuing rendering may own
+     * that exact closed preparation OR its actual matching open permit. */
+    synchronized boolean ownsRender(Freeze key, GeometryPresentationGate.Tag tag, long now) {
+        if (key == null || key != freeze || tag == null ||
+                tag.mode != GeometryPresentationGate.Mode.NATURAL) return false;
+        if (state == State.FROZEN) return ownerValid() && drained(key);
+        return state == State.OPEN && latest.sameTag(tag) && permits(permit, now);
+    }
+
+    /** Only called with a native broker's actual successful swap proof. A
+     * repeated exact receipt is an idempotent return, not a deadline renewal. */
+    synchronized OpenAck openOrRefresh(Freeze key, Proof proof, long now) {
+        if (key == null || key != freeze || proof == null) return null;
+        if (state == State.FROZEN) {
+            if (!open(key, proof, now)) return null;
+        } else if (state == State.OPEN) {
+            if (!permits(permit, now) || !latest.sameTag(proof)) return null;
+            if (!latest.sameReceipt(proof) && !refresh(permit, proof, now)) return null;
+        } else return null;
+        return new OpenAck(permit, latest, deadlineNs);
+    }
+
     synchronized boolean open(Freeze key, Proof proof, long now) {
-        if (!drained(key) || proof == null || !clock(now)) return false;
+        now = nowInsideLock(now);
+        if (!drained(key) || proof == null || !ownerValid() || !clock(now)) return false;
         final long end = proof.deadline(now);
         if (end <= now) return false;
         latest = proof;
@@ -121,7 +209,12 @@ public final class NativeSpatialInputGate {
     synchronized boolean refresh(Permit expected, Proof proof, long now) {
         if (!permits(expected, now) || expected.legacy() || proof == null ||
                 !latest.sameTag(proof) || proof.ordinal <= latest.ordinal ||
-                proof.captureNs < latest.captureNs || proof.presentedNs < latest.presentedNs) return false;
+                proof.captureNs < latest.captureNs || proof.uiPoseNs < latest.uiPoseNs || proof.presentedNs < latest.presentedNs) return false;
+        now = nowInsideLock(now);
+        if (!clock(now) || !ownerValid() || now >= deadlineNs) {
+            retireTagged();
+            return false;
+        }
         long end = proof.deadline(now);
         if (end <= now) return false;
         latest = proof;
@@ -130,6 +223,26 @@ public final class NativeSpatialInputGate {
     }
 
     synchronized Permit legacyPermit() { return state == State.LEGACY ? permit : null; }
+
+    /** Admission and retirement have one linearization point. Do not hold
+     * this monitor during the actual synchronous platform dispatch. */
+    synchronized Dispatch beginDispatch(Permit expected, long now) {
+        if (!permits(expected,now) || dispatches == Integer.MAX_VALUE) return null;
+        Dispatch token=new Dispatch(this);
+        dispatches++;
+        return token;
+    }
+
+    /** Release even on platform exceptions, exactly once. Foreign and
+     * duplicate completions cannot acknowledge another admission. */
+    synchronized boolean finishDispatch(Dispatch token) {
+        if (token == null || token.gate != this || token.finished) return false;
+        token.finished=true;
+        dispatches--;
+        return true;
+    }
+
+    synchronized boolean dispatchIdle() { return dispatches == 0; }
 
     /** Validate the exact tagged envelope without trusting any caller deadline. */
     synchronized Permit admit(Map<?,?> args, long now) {
@@ -151,7 +264,8 @@ public final class NativeSpatialInputGate {
         if (expected == null || permit != expected) return false;
         if (state == State.LEGACY) return expected.legacy();
         if (state != State.OPEN) return false;
-        if (!clock(now) || now >= deadlineNs) {
+        now = nowInsideLock(now);
+        if (!ownerValid() || !clock(now) || now >= deadlineNs) {
             retireTagged();
             return false;
         }
@@ -168,7 +282,8 @@ public final class NativeSpatialInputGate {
         if (expected == null) return false;
         if (state == State.RETIRED) return retiredPermit == expected;
         if (state != State.OPEN || permit != expected) return false;
-        if (!clock(now) || now >= deadlineNs) {
+        now = nowInsideLock(now);
+        if (!ownerValid() || !clock(now) || now >= deadlineNs) {
             retireTagged();
             return true;
         }
@@ -181,16 +296,38 @@ public final class NativeSpatialInputGate {
         return true;
     }
 
+    /** Retire only the original key, never a superseding freeze/open. The
+     * retired permit can identify delayed owner-specific native cancellation. */
+    synchronized Permit retireExact(Freeze key) {
+        if (key == null || key != freeze || state == State.LEGACY || state == State.DISPOSED) return null;
+        retireTagged();
+        return retiredPermit;
+    }
+
+    synchronized boolean isCurrentAck(OpenAck ack, long now) {
+        return ack != null && permits(ack.permit,now) && latest.sameReceipt(ack.proof)
+                && deadlineNs == ack.deadlineNs;
+    }
+
+    synchronized Permit permitFor(Freeze key) {
+        return key != null && key == freeze && state == State.OPEN ? permit : null;
+    }
+
+    synchronized boolean isRetiredPermit(Permit expected) {
+        return expected != null && state == State.RETIRED && retiredPermit == expected;
+    }
+
     synchronized void retireTagged() {
         if (state == State.LEGACY || state == State.DISPOSED) return;
         retiredPermit = permit != null ? permit : retiredPermit;
         state = State.RETIRED;
+        renderValidity = null;
         permit = null; latest = null; deadlineNs = 0;
         webDrained = externalDrained = false;
     }
 
     synchronized void dispose() {
-        state = State.DISPOSED; permit = null; retiredPermit = null; latest = null;
+        state = State.DISPOSED; renderValidity = null; permit = null; retiredPermit = null; latest = null;
         deadlineNs = 0; webDrained = externalDrained = false;
     }
 }

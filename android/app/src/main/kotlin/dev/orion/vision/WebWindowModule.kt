@@ -144,6 +144,15 @@ class WebWindowModule(
             result.error("spatial_input_owner", "window generation mismatch", null)
             return
         }
+        // Reserve exact synchronous admission before invoking WebView. A
+        // renderer retirement closes subsequent admissions immediately but
+        // waits to display incompatible geometry until this invocation ends.
+        val dispatch = if (permit != null) spatialInput.beginDispatch(permit,SystemClock.elapsedRealtimeNanos()) else null
+        if (spatial && dispatch == null) {
+            result.error("spatial_input_closed","geometry input retired before dispatch",null)
+            return
+        }
+        try {
         when (method) {
             "destroy" -> {
                 w.dispose(); windows.remove(w.id); result.success(null)
@@ -175,16 +184,20 @@ class WebWindowModule(
                     (args["dx"] as Number).toDouble(), (args["dy"] as Number).toDouble()))
             }
             "tap" -> {
-                w.tap((args["x"] as Number).toFloat(), (args["y"] as Number).toFloat(), (args["holdMs"] as? Number)?.toLong() ?: 60L, permit!!)
-                result.success(null)
+                val owner = permit!!
+                val accepted = w.tap((args["x"] as Number).toFloat(), (args["y"] as Number).toFloat(), (args["holdMs"] as? Number)?.toLong() ?: 60L, owner)
+                if (!accepted && !owner.legacy()) result.error("spatial_input_closed","tagged tap not admitted",null)
+                else result.success(null)
             }
             "swipe" -> {
-                w.swipe(
+                val owner = permit!!
+                val accepted = w.swipe(
                     (args["x1"] as Number).toFloat(), (args["y1"] as Number).toFloat(),
                     (args["x2"] as Number).toFloat(), (args["y2"] as Number).toFloat(),
-                    (args["ms"] as? Number)?.toLong() ?: 300L, permit!!,
+                    (args["ms"] as? Number)?.toLong() ?: 300L, owner,
                 )
-                result.success(null)
+                if (!accepted && !owner.legacy()) result.error("spatial_input_closed","tagged swipe not admitted",null)
+                else result.success(null)
             }
             "type" -> w.type(args["text"] as String, result)
             "key" -> w.key(args["key"] as String, result)
@@ -201,16 +214,29 @@ class WebWindowModule(
             )
             else -> result.notImplemented()
         }
+        } finally {
+            if (dispatch != null) spatialInput.finishDispatch(dispatch)
+        }
     }
 
     // Exact-owner watchdog for a future real tagged permit. Every native
     // callback also checks elapsedRealtime; Handler uptime alone is not proof.
+    internal var onSpatialPermitExpired: ((NativeSpatialInputGate.Permit) -> Unit)? = null
+    internal fun armSpatialPermit(permit: NativeSpatialInputGate.Permit) {
+        if (spatialInput.deadlineFor(permit) != null) scheduleTaggedExpiry(permit)
+    }
+    internal fun cancelRetiredSpatialPermit(permit: NativeSpatialInputGate.Permit) {
+        if (!spatialInput.isRetiredPermit(permit)) return
+        for (w in windows.values.toList()) w.cancelSpatialInput(permit)
+    }
+
     private fun scheduleTaggedExpiry(permit: NativeSpatialInputGate.Permit) {
         expiryWake?.let { main.removeCallbacks(it) }
         val deadline = spatialInput.deadlineFor(permit) ?: return
         expiryWake = Runnable {
             if (spatialInput.expireIfOwner(permit, SystemClock.elapsedRealtimeNanos())) {
-                for (w in windows.values.toList()) w.cancelSpatialInput()
+                cancelRetiredSpatialPermit(permit)
+                onSpatialPermitExpired?.invoke(permit)
             } else if (spatialInput.deadlineFor(permit) != null) {
                 scheduleTaggedExpiry(permit)
             }
@@ -319,6 +345,7 @@ class WebWindowModule(
         private var lastX = 0f
         private var lastY = 0f
         private val scheduled = WebGestureLease()
+        private var scheduledPermit: NativeSpatialInputGate.Permit? = null
         private val callbackOwner = Any()
 
         @SuppressLint("SetJavaScriptEnabled")
@@ -587,13 +614,15 @@ class WebWindowModule(
             return true
         }
 
-        fun cancelSpatialInput(): Boolean {
+        fun cancelSpatialInput(expected: NativeSpatialInputGate.Permit? = null): Boolean {
             if (disposed) return true
-            val hadContact = touching || scheduled.active
-            // Retire state and callback ownership before dispatching. A
-            // reentrant callback cannot repeat this cancellation or send UP.
-            touching = false; rawPermit = null; rawContact = null
-            cancelScheduled(sendCancel = false)
+            val rawOwned = touching && (expected == null || rawPermit === expected)
+            val scheduledOwned = scheduled.active && (expected == null || scheduledPermit === expected)
+            val hadContact = rawOwned || scheduledOwned
+            // Retire captured state before dispatching. Never cancel an
+            // unrelated newer permit from a delayed renderer retirement.
+            if (expected == null || rawOwned) { touching = false; rawPermit = null; rawContact = null }
+            if (expected == null || scheduledOwned) cancelScheduled(sendCancel = false)
             if (hadContact) {
                 try {
                     dispatch(MotionEvent.ACTION_CANCEL, lastX, lastY, SystemClock.uptimeMillis())
@@ -625,6 +654,7 @@ class WebWindowModule(
 
         private fun cancelScheduled(sendCancel: Boolean) {
             val active = scheduled.cancel()
+            scheduledPermit = null
             main.removeCallbacksAndMessages(callbackOwner)
             if (active && sendCancel && !disposed) {
                 try {
@@ -641,6 +671,7 @@ class WebWindowModule(
             cancelScheduled(sendCancel = true)
             downTime = SystemClock.uptimeMillis()
             val lease = scheduled.begin()
+            scheduledPermit = permit
             try {
                 dispatch(MotionEvent.ACTION_DOWN, x, y, downTime)
             } catch (e: Exception) {
@@ -655,36 +686,43 @@ class WebWindowModule(
             permit: NativeSpatialInputGate.Permit) {
             main.postAtTime({
                 if (!disposed && scheduled.owns(lease)) {
-                    if (!spatialInput.permits(permit, SystemClock.elapsedRealtimeNanos())) {
-                        cancelSpatialInput()
+                    val reservation = spatialInput.beginDispatch(permit,SystemClock.elapsedRealtimeNanos())
+                    if (reservation == null) {
+                        cancelSpatialInput(permit)
                         return@postAtTime
                     }
                     try {
                         dispatch(action, x, y, SystemClock.uptimeMillis())
-                        if (action == MotionEvent.ACTION_UP) scheduled.finish(lease)
+                        if (action == MotionEvent.ACTION_UP) {
+                            scheduled.finish(lease)
+                            scheduledPermit = null
+                        }
                     } catch (_: Exception) {
                         spatialCancelUncertain = true
                         cancelScheduled(sendCancel = false)
+                    } finally {
+                        spatialInput.finishDispatch(reservation)
                     }
                 }
             }, callbackOwner, at)
         }
 
-        fun tap(nx: Float, ny: Float, holdMs: Long, permit: NativeSpatialInputGate.Permit) {
+        fun tap(nx: Float, ny: Float, holdMs: Long, permit: NativeSpatialInputGate.Permit): Boolean {
             val x = nx * width
             val y = ny * height
-            val lease = beginScheduled(x, y, permit) ?: return
+            val lease = beginScheduled(x, y, permit) ?: return false
             scheduledEvent(lease, MotionEvent.ACTION_UP, x, y, downTime + holdMs.coerceIn(1L, 1500L), permit)
+            return true
         }
 
-        fun swipe(nx1: Float, ny1: Float, nx2: Float, ny2: Float, ms: Long, permit: NativeSpatialInputGate.Permit) {
+        fun swipe(nx1: Float, ny1: Float, nx2: Float, ny2: Float, ms: Long, permit: NativeSpatialInputGate.Permit): Boolean {
             val x1 = nx1 * width
             val y1 = ny1 * height
             val x2 = nx2 * width
             val y2 = ny2 * height
             val duration = ms.coerceIn(1L, 1500L)
             val steps = maxOf(4, (duration / 12L).toInt())
-            val lease = beginScheduled(x1, y1, permit) ?: return
+            val lease = beginScheduled(x1, y1, permit) ?: return false
             val start = downTime
             for (i in 1..steps) {
                 val f = i.toFloat() / steps
@@ -693,6 +731,7 @@ class WebWindowModule(
                     x1 + (x2 - x1) * e, y1 + (y2 - y1) * e, start + duration * i / steps, permit)
             }
             scheduledEvent(lease, MotionEvent.ACTION_UP, x2, y2, start + duration + 8, permit)
+            return true
         }
 
         private fun dispatch(action: Int, x: Float, y: Float, time: Long) {

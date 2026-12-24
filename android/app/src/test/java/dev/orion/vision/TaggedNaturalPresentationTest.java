@@ -122,4 +122,86 @@ public class TaggedNaturalPresentationTest {
         assertTrue(f.adapter.arm(f.owner,next,f.stamp,f.now+12));
         assertNotNull(f.adapter.authorize(f.owner,f.stamp,2,1,f.now+12,true,true,true,f.now+13));
     }
+    private static NativeSpatialInputGate.Freeze drain(NativeSpatialInputGate g,long epoch) {
+        NativeSpatialInputGate.Freeze key=g.freeze(g.bridgeSession,epoch);
+        assertTrue(g.ackWeb(key)); assertTrue(g.ackExternal(key));
+        return key;
+    }
+
+    private static NativeSpatialInputGate.OpenAck accept(Fixture f,NativeSpatialInputGate g,
+            NativeSpatialInputGate.Freeze key, TaggedNaturalPresentation.Receipt receipt,long now) {
+        return f.adapter.openOrRefresh(g,key,f.owner,f.tag,receipt.draw.ordinal,
+                receipt.draw.stamp.captureNs,receipt.draw.poseNs,receipt.presentedNs,now);
+    }
+
+    @Test public void brokerMatchesOnlyActualSuccessfulReceiptAndExactFreeze() {
+        Fixture f=new Fixture();
+        NativeSpatialInputGate g=new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze key=drain(g,1);
+        assertTrue(f.adapter.prepare(f.owner,f.stamp,f.tag,0,f.now,key));
+        assertTrue(f.adapter.arm(f.owner,f.tag,f.stamp,f.now));
+        assertNull(f.adapter.openOrRefresh(g,key,f.owner,f.tag,1,f.stamp.captureNs,
+                f.now+1,f.now+11,f.now+12));
+        TaggedNaturalPresentation.Draw failed=f.draw(1,1,true,true,true);
+        assertNull(f.adapter.complete(failed,f.owner,f.stamp,false,f.now+11));
+        assertNull(f.adapter.openOrRefresh(g,key,f.owner,f.tag,1,f.stamp.captureNs,
+                f.now+1,f.now+11,f.now+12));
+        TaggedNaturalPresentation.Draw valid=f.adapter.authorize(f.owner,f.stamp,1,2,f.now+12,
+                true,true,true,f.now+13);
+        TaggedNaturalPresentation.Receipt r=f.adapter.complete(valid,f.owner,f.stamp,true,f.now+14);
+        assertNotNull(r);
+        NativeSpatialInputGate other=new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze foreign=drain(other,1);
+        assertNull(accept(f,other,foreign,r,f.now+15));
+        assertNull(f.adapter.openOrRefresh(g,key,f.owner,f.tag,2,f.stamp.captureNs,
+                r.draw.poseNs,r.presentedNs+1,f.now+15));
+        NativeSpatialInputGate.OpenAck ack=accept(f,g,key,r,f.now+15);
+        assertNotNull(ack);
+        assertEquals(r.draw.ordinal,ack.proof.ordinal);
+        assertEquals(r.presentedNs,ack.proof.presentedNs);
+        assertTrue(g.ownsRender(key,f.tag,f.now+16));
+    }
+
+    @Test public void roundTripCanUsePriorActualReceiptWhileNewerSameTagWasSwapped() {
+        Fixture f=new Fixture();
+        NativeSpatialInputGate g=new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze key=drain(g,1);
+        assertTrue(f.adapter.prepare(f.owner,f.stamp,f.tag,0,f.now,key));
+        assertTrue(f.adapter.arm(f.owner,f.tag,f.stamp,f.now));
+        TaggedNaturalPresentation.Receipt r1=f.adapter.complete(f.draw(1,1,true,true,true),
+                f.owner,f.stamp,true,f.now+11);
+        assertNotNull(r1);
+        f.adapter.onNewLatch(2);
+        assertFalse(f.adapter.receiptCurrent(r1,f.owner,f.now+12));
+        TaggedNaturalPresentation.Draw d2=f.adapter.authorize(f.owner,f.stamp,1,2,f.now+13,
+                true,true,true,f.now+14);
+        TaggedNaturalPresentation.Receipt r2=f.adapter.complete(d2,f.owner,f.stamp,true,f.now+15);
+        assertNotNull(r2);
+        NativeSpatialInputGate.OpenAck a1=accept(f,g,key,r1,f.now+16);
+        assertNotNull(a1);
+        NativeSpatialInputGate.OpenAck a2=accept(f,g,key,r2,f.now+17);
+        assertNotNull(a2);
+        assertSame(a1.permit,a2.permit);
+        assertNull(accept(f,g,key,r1,f.now+18));
+        f.adapter.invalidateProofs();
+        assertNull(accept(f,g,key,r2,f.now+19));
+        assertSame(a2.permit,g.retireExact(key));
+        assertFalse(g.ownsRender(key,f.tag,f.now+20));
+    }
+
+    @Test public void invalidActualTaggedDrawDropsBrokerProofBeforeAnyFurtherOpen() {
+        Fixture f=new Fixture();
+        NativeSpatialInputGate g=new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze key=drain(g,1);
+        assertTrue(f.adapter.prepare(f.owner,f.stamp,f.tag,0,f.now,key));
+        assertTrue(f.adapter.arm(f.owner,f.tag,f.stamp,f.now));
+        TaggedNaturalPresentation.Receipt r=f.adapter.complete(f.draw(1,1,true,true,true),
+                f.owner,f.stamp,true,f.now+11);
+        assertNotNull(r);
+        f.adapter.onNewLatch(2);
+        assertNull(f.adapter.authorize(f.owner,f.stamp,2,2,f.now+12,true,true,true,f.now+13));
+        assertNull(accept(f,g,key,r,f.now+14));
+        f.adapter.invalidate();
+        assertNull(accept(f,g,key,r,f.now+15));
+    }
 }

@@ -78,13 +78,14 @@ class MainActivity : FlutterActivity() {
 
         camera = CameraModule(this, textures, messenger)
         head = HeadSensors(this, messenger)
-        val inputOwner = NativeSpatialInputGate()
+        val inputOwner = NativeSpatialInputGate(java.util.function.LongSupplier { android.os.SystemClock.elapsedRealtimeNanos() })
         nativeSpatialInput = inputOwner
         val webOwner = WebWindowModule(this, textures, messenger, inputOwner) { permissionResult == null }
         val externalOwner = ShizukuModule(this, textures, messenger, inputOwner)
         webWindows = webOwner
         shizuku = externalOwner
-        MethodChannel(messenger, "orion/spatial_input").setMethodCallHandler { call, result ->
+        val spatialInputChannel = MethodChannel(messenger, "orion/spatial_input")
+        spatialInputChannel.setMethodCallHandler { call, result ->
             if (nativeSpatialInput !== inputOwner) {
                 result.error("spatial_input_owner", "retired bridge session", null)
                 return@setMethodCallHandler
@@ -111,9 +112,37 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
-                // No actual tagged compositor presentation provider exists yet.
-                // Never manufacture native proof from method-call arguments.
-                "thaw" -> result.error("presentation_unavailable", "tagged presentation not wired", null)
+                "thaw", "refresh" -> {
+                    val a = call.arguments as? Map<*, *>
+                    val bridge = NativeSpatialInputGate.exactPositive(a?.get("bridgeSession"))
+                    val inputEpoch = NativeSpatialInputGate.exactPositive(a?.get("inputEpoch"))
+                    val session = NativeSpatialInputGate.exactPositive(a?.get("session"))
+                    val generation = NativeSpatialInputGate.exactPositive(a?.get("generation"))
+                    val cameraEpoch = NativeSpatialInputGate.exactPositive(a?.get("cameraEpoch"))
+                    val revision = NativeSpatialInputGate.exactPositive(a?.get("cameraRevision"))
+                    val ordinal = NativeSpatialInputGate.exactPositive(a?.get("latchOrdinal"))
+                    val capture = NativeSpatialInputGate.exactPositive(a?.get("captureNs"))
+                    val pose = NativeSpatialInputGate.exactPositive(a?.get("uiPoseNs"))
+                    val presented = NativeSpatialInputGate.exactPositive(a?.get("presentedNs"))
+                    if (!::compositor.isInitialized || bridge == null || inputEpoch == null ||
+                        session == null || generation == null || cameraEpoch == null || revision == null ||
+                        ordinal == null || capture == null || pose == null || presented == null ||
+                        a?.get("mode") != "natural") {
+                        result.error("presentation_unavailable","invalid actual receipt identity",null)
+                    } else {
+                        compositor.settleTaggedNatural(inputOwner,bridge,inputEpoch,session,generation,cameraEpoch,revision,
+                            ordinal,capture,pose,presented,call.method == "refresh") { ack, permit ->
+                            if (nativeSpatialInput !== inputOwner || ack == null || permit == null ||
+                                !inputOwner.permits(permit,android.os.SystemClock.elapsedRealtimeNanos())) {
+                                if (permit != null) compositor.taggedPermitExpired(permit)
+                                result.success(null)
+                            } else {
+                                webOwner.armSpatialPermit(permit)
+                                result.success(ack)
+                            }
+                        }
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -138,6 +167,13 @@ class MainActivity : FlutterActivity() {
         compositor.onTaggedNaturalPresented = { receipt ->
             compositorChannel.invokeMethod("taggedNaturalPresented", receipt)
         }
+        compositor.onTaggedNaturalRetired = { retired, permit ->
+            if (nativeSpatialInput === inputOwner) {
+                if (permit != null) webOwner.cancelRetiredSpatialPermit(permit)
+                spatialInputChannel.invokeMethod("taggedNaturalRetired",retired)
+            }
+        }
+        webOwner.onSpatialPermitExpired = { permit -> compositor.taggedPermitExpired(permit) }
         compositor.onAutoOff = { reason -> compositorChannel.invokeMethod("autoOff", mapOf("reason" to reason)) }
         compositorChannel.setMethodCallHandler { call, result ->
             try {
@@ -164,8 +200,8 @@ class MainActivity : FlutterActivity() {
                             generation == null || cameraEpoch == null || revision == null || a?.get("mode") != "natural") {
                             result.error("geometry_prepare", "invalid owner or drain", null)
                         } else {
-                            compositor.prepareTaggedNatural(session,generation,cameraEpoch,revision,key,
-                                { nativeSpatialInput === inputOwner && inputOwner.drained(key) }) { ok ->
+                            compositor.prepareTaggedNatural(session,generation,cameraEpoch,revision,inputOwner,key,
+                                { nativeSpatialInput === inputOwner }) { ok ->
                                 result.success(mapOf(
                                     "phase" to if (ok) "prepared" else "rejected",
                                     "bridgeSession" to key.session, "inputEpoch" to key.epoch,
@@ -499,6 +535,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pauseWork()
         if (::nativeSpatialInput.isInitialized) nativeSpatialInput.dispose()
         unregisterReceiver(commandReceiver)
         if (::camera.isInitialized) camera.dispose()

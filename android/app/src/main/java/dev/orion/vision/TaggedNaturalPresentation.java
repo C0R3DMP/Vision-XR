@@ -1,5 +1,7 @@
 package dev.orion.vision;
 
+import java.util.ArrayDeque;
+
 /** Exact GL adapter for tagged Natural frames. The caller supplies observed
  * EGL/session ownership and actual latched buffers, never channel proof.
  * Legacy is unchanged until an explicit successful prepare. */
@@ -57,12 +59,25 @@ final class TaggedNaturalPresentation {
     private GeometryPresentationGate.Tag tag;
     private Draw outstanding;
     private Receipt latest;
+    // Latest callback is invalidated on latch; previously actually swapped
+    // receipts remain candidates briefly for channel round trips only while
+    // the physical same-tag presentation stays eligible.
+    private final ArrayDeque<Receipt> proofs = new ArrayDeque<>();
+    private Receipt displayed;
+    private NativeSpatialInputGate.Freeze inputKey;
+    private static final int MAX_PROOFS = 16;
     private boolean tagged;
     private long minimumOrdinal, preparedAtNs, armedAtNs;
 
     synchronized boolean tagged() { return tagged; }
     synchronized boolean prepare(Owner owner, NativeCameraProjection.Stamp stamp,
                                  GeometryPresentationGate.Tag request,long latchedOrdinal,long now) {
+        return prepare(owner,stamp,request,latchedOrdinal,now,null);
+    }
+
+    synchronized boolean prepare(Owner owner, NativeCameraProjection.Stamp stamp,
+                                 GeometryPresentationGate.Tag request,long latchedOrdinal,long now,
+                                 NativeSpatialInputGate.Freeze key) {
         if (owner == null || latchedOrdinal < 0L || !owner.valid(stamp,now) || request == null
                 || request.mode != GeometryPresentationGate.Mode.NATURAL
                 || request.session != owner.session.id || request.epoch != owner.basis.epoch
@@ -83,7 +98,9 @@ final class TaggedNaturalPresentation {
             return false;
         }
         if (!gate.prepare(owner.session,owner.session.lifecycle,request,now)) return false;
-        tagged=true; prepared=owner; tag=request; outstanding=null; latest=null;
+        tagged=true; prepared=owner; tag=request; outstanding=null;
+        invalidateProofs();
+        inputKey=key;
         minimumOrdinal=latchedOrdinal; preparedAtNs=now; armedAtNs=0L;
         return true;
     }
@@ -127,7 +144,7 @@ final class TaggedNaturalPresentation {
         if (armedAtNs <= 0L || ordinal <= minimumOrdinal || poseNs < armedAtNs ||
                 uiGeneration != tag.generation || !poseValid || !cameraVisible || !worldUiVisible) {
             // A bad *new* actual latch cannot reuse a previously valid receipt.
-            latest=null;
+            invalidateProofs();
             return null;
         }
         GeometryPresentationGate.Ticket ticket=gate.authorize(owner.session,owner.session.lifecycle,
@@ -157,15 +174,19 @@ final class TaggedNaturalPresentation {
         if (!canSwap(draw,actual,stamp,now) || !success) {
             outstanding=null;
             // Do not allow an earlier proof to survive a failed tagged swap.
-            latest=null;
+            invalidateProofs();
             return null;
         }
         outstanding=null;
         if (draw.repeat) return null;
         if (gate.completeSwap(actual.session,actual.session.lifecycle,draw.ticket,true,now)==null) {
-            latest=null; return null;
+            invalidateProofs(); return null;
         }
-        return latest=new Receipt(draw,now);
+        latest=new Receipt(draw,now);
+        displayed=latest;
+        if (proofs.size() == MAX_PROOFS) proofs.removeFirst();
+        proofs.addLast(latest);
+        return latest;
     }
 
     /** Main-thread callback must additionally recheck live EGL/params/gyro
@@ -176,6 +197,44 @@ final class TaggedNaturalPresentation {
                 && now>=receipt.presentedNs && now-receipt.presentedNs<GeometryPresentationGate.WATCHDOG_NS
                 && receipt.draw.poseNs>0L && receipt.draw.poseNs-now<=GeometryPresentationGate.POSE_FUTURE_TOLERANCE_NS
                 && now-receipt.draw.poseNs<=GeometryPresentationGate.UI_MAX_AGE_NS;
+    }
+
+    /** Match channel identity to retained *actual* successful swap proof.
+     * The caller must also check current EGL, params, camera and gyro owner.
+     * No caller-provided timing/visibility values become a proof. */
+    synchronized NativeSpatialInputGate.OpenAck openOrRefresh(
+            NativeSpatialInputGate input, NativeSpatialInputGate.Freeze key,
+            Owner actual, GeometryPresentationGate.Tag request,
+            long ordinal, long captureNs, long poseNs, long presentedNs, long now) {
+        if (input == null || key == null || key != inputKey || prepared == null
+                || !prepared.same(actual) || !tag.same(request) || displayed == null
+                || !proofFresh(displayed,now)) return null;
+        for (Receipt candidate : proofs) {
+            Draw d=candidate.draw;
+            if (d.ordinal != ordinal || d.stamp.captureNs != captureNs || d.poseNs != poseNs
+                    || candidate.presentedNs != presentedNs || !proofFresh(candidate,now)) continue;
+            NativeSpatialInputGate.Proof proof = new NativeSpatialInputGate.Proof(
+                    d.tag.session,d.tag.generation,d.tag.epoch,d.tag.revision,d.ordinal,
+                    d.stamp.captureNs,d.poseNs,candidate.presentedNs,true);
+            return input.openOrRefresh(key,proof,now);
+        }
+        return null;
+    }
+
+    private boolean proofFresh(Receipt r,long now) {
+        return r != null && prepared != null && prepared.same(r.draw.owner)
+                && tag.same(r.draw.tag) && prepared.valid(r.draw.stamp,now)
+                && now >= r.presentedNs && now-r.presentedNs < GeometryPresentationGate.WATCHDOG_NS
+                && r.draw.poseNs > 0 && r.draw.poseNs-now <= GeometryPresentationGate.POSE_FUTURE_TOLERANCE_NS
+                && now-r.draw.poseNs <= GeometryPresentationGate.UI_MAX_AGE_NS;
+    }
+
+    /** Call before swapping any ineligible tagged frame, or on owner loss.
+     * A latched replacement alone is not physically displayed yet. */
+    synchronized void invalidateProofs() {
+        latest=null;
+        displayed=null;
+        proofs.clear();
     }
 
     synchronized void invalidate() {

@@ -182,6 +182,7 @@ class OrionRuntime {
           compositor.taggedNaturalReady(snapshot.signature);
     },
     owner: compositor.taggedNaturalOwner, prepare: compositor.prepareTaggedNatural,
+    admitNative: NativeSpatialInputChannel.admitTagged,
     presentedScene: (tag) { presentedInputSceneTag = tag; },
   );
 
@@ -558,7 +559,16 @@ class OrionRuntime {
       passthroughLatencyMs: () => settings.cameraLatencyMs,
     );
     registry = RegionRegistry();
-    windows = WindowManagerImpl(input: hub, inputFence: spatialInputFence, currentGaze: () => (hub.head.value.yaw, hub.head.value.pitch));
+    windows = WindowManagerImpl(input: hub, inputFence: spatialInputFence,
+      currentGaze: () => (hub.head.value.yaw, hub.head.value.pitch),
+      spatialWireFor: (lease) {
+        final request = taggedNatural.openedRequestFor(lease);
+        if (request == null) return null;
+        final tag = request.tag;
+        return SpatialWire(bridgeSession:request.bridgeSession,epoch:request.inputEpoch,
+          renderSession:tag.session,generation:tag.generation,cameraEpoch:tag.cameraEpoch,
+          cameraRevision:tag.cameraRevision,mode:tag.mode.name);
+      });
     windows.rememberedModes.addAll(spatial.anchorModes);
     windows.onModesChanged = (modes) {
       spatial.anchorModes
@@ -752,6 +762,7 @@ class OrionRuntime {
     unawaited(handModels.apply());
     hands.decodeViewportFrame = _handInViewport;
     compositor.onTaggedNaturalReceipt = taggedNatural.receive;
+    NativeSpatialInputChannel.onTaggedRetired(taggedNatural.retired);
     compositor.onLiveProjection = _confirmViewport;
     compositor.onProjectionLost = _viewportRendererLost;
     compositor.onLegacyViewport = _legacyViewportPresented;
@@ -1242,7 +1253,16 @@ class OrionRuntime {
     _runtimeDisposed = true;
     fakeHands?.stop();
     compositor.onTaggedNaturalReceipt = null;
+    NativeSpatialInputChannel.onTaggedRetired(null);
+    final taggedWasRequested = taggedNatural.requested;
     taggedNatural.dispose();
+    // Runtime teardown cannot complete another local drain, but invalidate
+    // native admission now even while Dart is disposing its participants.
+    final bridge = _nativeBridgeSession;
+    if (taggedWasRequested && bridge != null && spatialInputFence.lease.epoch > 0) {
+      unawaited(NativeSpatialInputChannel.freeze(bridge,spatialInputFence.lease.epoch)
+          .then<void>((_) {}, onError:(Object _,StackTrace _) {}));
+    }
     spatialInputFence.removeListener(_onSpatialInputFence);
     spatialInputFence.invalidateTagged();
     spatialInputFence.dispose();
