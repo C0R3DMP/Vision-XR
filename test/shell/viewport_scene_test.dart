@@ -82,6 +82,20 @@ void main() {
     },
   );
 
+  test('only the accepted calibrated stereo scene acknowledges the epoch', () {
+    Map<String, Object?> wire(SceneGeometry s, {int request = 1, int retiring = 0, bool native = true}) =>
+        NativeCompositorClient.paramsFor(s, dpr: 1, nativeCamera: native,
+          rollSign: 1, camLatencyMs: 0,
+          requestedProjectionEpoch: request, retiringProjectionEpoch: retiring);
+    expect(wire(scene())['projectionEpoch'], '1');
+    expect(wire(scene()).containsKey('acceptedProjectionEpoch'), isFalse);
+    expect(wire(scene(calibration: c))['acceptedProjectionEpoch'], '1');
+    expect(wire(scene(calibration: c), request: 2).containsKey('acceptedProjectionEpoch'), isFalse);
+    expect(wire(scene(calibration: c), retiring: 1).containsKey('acceptedProjectionEpoch'), isFalse);
+    expect(wire(scene(calibration: c), native: false).containsKey('acceptedProjectionEpoch'), isFalse);
+    expect(wire(scene(stereo: false, calibration: c)).containsKey('acceptedProjectionEpoch'), isFalse);
+  });
+
   test('calibration remains opt-in; flat preview is unaffected', () {
     final a = scene(stereo: false);
     final b = scene(stereo: false, calibration: c);

@@ -360,6 +360,16 @@ class HandOcclusion {
             active = 0
             return
         }
+        if (viewportEpoch > 0L && f == null) {
+            if (tracks.isNotEmpty() || active > 0 || lastSeq != -1L) {
+                tracks.clear()
+                active = 0
+                lastSeq = -1L
+                drawnIds.fill(0)
+                version++
+            }
+            return
+        }
         if (f != null && f.seq != lastSeq) {
             lastSeq = f.seq
             f.inViewport(viewportEpoch)?.let { ingest(it, map, displayRotation, rollSign) }

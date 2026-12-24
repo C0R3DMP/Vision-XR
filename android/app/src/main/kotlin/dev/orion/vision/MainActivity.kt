@@ -287,6 +287,7 @@ class MainActivity : FlutterActivity() {
             },
             recordStrip = a["recordStrip"] != false,
             requestedProjectionEpoch = (a["projectionEpoch"] as? String)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+            acceptedProjectionEpoch = (a["acceptedProjectionEpoch"] as? String)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
             retiringProjectionEpoch = (a["retiringProjectionEpoch"] as? String)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
             environmentMode = EnvironmentMode.parse(a["environmentMode"]),
         )

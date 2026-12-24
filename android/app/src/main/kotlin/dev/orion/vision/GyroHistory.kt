@@ -12,6 +12,7 @@ object GyroHistory {
     private val q = DoubleArray(N * 4)
     private var head = 0
     private var count = 0
+    private var historyEpoch = 0L
 
     @Synchronized
     fun add(timestampNs: Long, values: FloatArray) {
@@ -106,8 +107,29 @@ object GyroHistory {
         return true
     }
 
+    /**
+     * Resolve a source pose only while its timestamp is represented in this
+     * history. The Flutter strip stores microseconds, so permit only its
+     * rounding error (±500 ns) at either boundary, never a lost source.
+     * Sampling and returning the generation happen under the same lock.
+     */
+    @Synchronized
+    fun matrixAtSource(tNs: Long, out: DoubleArray): Long? {
+        if (count == 0 || tNs <= 0L) return null
+        val newest = t[(head - 1 + N) % N]
+        val oldest = t[(head - count + N) % N]
+        if ((tNs > newest && tNs - newest > 500L) ||
+            (tNs < oldest && oldest - tNs > 500L)) return null
+        if (!matrixAt(tNs, out) || !out.all { it.isFinite() }) return null
+        return historyEpoch
+    }
+
+    @Synchronized
+    fun epoch(): Long = historyEpoch
+
     @Synchronized
     fun clear() {
+        historyEpoch++
         head = 0
         count = 0
     }

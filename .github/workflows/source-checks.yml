@@ -1,4 +1,4 @@
-name: R17 source checks
+name: Vision-XR source checks
 on: [push, pull_request]
 permissions:
   contents: read
@@ -16,3 +16,5 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra android/app/src/test/cpp/latest_ready_frame_test.cc -o /tmp/latest_ready_frame_test
           /tmp/latest_ready_frame_test
+      - name: Host Kotlin and Java regression tests
+        run: bash tools/run_host_regressions.sh
