@@ -83,3 +83,13 @@ full Flutter tests/analyze, Android unit/lint/assemble and permission manifest
 audit. Test private signed APK only after independent review and hardware
 acceptance with bounded short sessions, outside headset first. Don't ask user
 to recreate unsafe overheating. No new build just to inspect geometry.
+
+## R21 isolated projection contract
+The first milestone adds a camera-ray coverage calculation, a mono-MR scene
+origin, round-trip input/scene tests, and an explicit native bridge refusal
+until the presented generation is wired end to end. There is no runtime
+activation. An intentionally asymmetric synthetic test profile needs ~3.96x
+the natural focal to cover the optical band: a clear reason to reject a
+blind full-screen scale. This is not a measured S21 FE/headset value.
+Future activation must use a physically measured lens profile, bounded
+scale policy and per-window rendering; the natural view remains unchanged.

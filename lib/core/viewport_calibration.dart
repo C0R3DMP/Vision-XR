@@ -1,5 +1,8 @@
 import 'dart:math' as math;
 
+/// Undistorted eye-pixel extents from its optical axis; y increases downward.
+typedef EyeRayBounds = ({double left, double top, double right, double bottom});
+
 /// The shared normalized top-down basis, never a viewer lens profile.
 /// Tokens and timestamps are decimal strings on the bridge, so web/logging
 /// code never has to round an elapsedRealtimeNs through a double.
@@ -92,6 +95,42 @@ final class ViewportCalibration {
       cx,
       cy,
     );
+  }
+
+  /// Smallest common focal that puts the two eyes' requested rays into this
+  /// camera's calibrated texture. Does not create any new camera pixels.
+  /// A limit rather than a clamp lets callers reject excessive scale changes.
+  double? coveringFocal(
+    Iterable<EyeRayBounds> bounds, {
+    required double maximum,
+    double minimum = 0,
+    double uvInset = 1e-6,
+  }) {
+    if (![maximum, minimum, uvInset].every((v) => v.isFinite) ||
+        maximum <= 0 || minimum < 0 || minimum > maximum ||
+        uvInset < 0 ||
+        uvInset >= math.min(math.min(xCenter, 1-xCenter), math.min(yCenter, 1-yCenter))) {
+      return null;
+    }
+    var focal = minimum;
+    var count = 0;
+    for (final b in bounds) {
+      if (![b.left, b.top, b.right, b.bottom].every((v) => v.isFinite) ||
+          b.left >= 0 || b.top >= 0 || b.right <= 0 || b.bottom <= 0) {
+        return null;
+      }
+      count++;
+      for (final candidate in [
+        -b.left*xSlope/(xCenter-uvInset),
+        b.right*xSlope/(1-xCenter-uvInset),
+        -b.top*ySlope/(yCenter-uvInset),
+        b.bottom*ySlope/(1-yCenter-uvInset),
+      ]) {
+        focal = math.max(focal, candidate);
+      }
+    }
+    return count > 0 && focal.isFinite && focal > 0 && focal <= maximum
+        ? focal : null;
   }
 
   ({double fx, double fy, double cx, double cy}) get imageK => (

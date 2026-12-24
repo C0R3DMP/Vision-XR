@@ -109,7 +109,7 @@ abstract final class RayCaster {
     final e = scene.left;
     final q = Vector3((px.dx - e.axis.dx) / scene.focalPx, -(px.dy - e.axis.dy) / scene.focalPx, 1);
     final rot = SceneGeometry.headRotation(pose);
-    final eyeOffset = scene.stereo ? -scene.viewer.interLensM / 2 : 0.0;
+    final eyeOffset = scene.viewEyeOffsetM(true);
     final origin = rot.transformed3(Vector3(eyeOffset, 0, 0))..add(Vector3(pose.x, pose.y, pose.z));
     final dir = rot.transformed3(q)..normalize();
     return (origin, dir);

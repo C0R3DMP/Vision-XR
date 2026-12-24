@@ -107,7 +107,7 @@ class SceneGeometry {
     this.lensCorrection = true,
     this.uiDegPerPt = kUiDegPerPt,
     this.hudDegPerPt = kHudDegPerPt,
-  }) {
+  }) : cameraFrustum = false {
     if (stereo) {
       final (l, r) = EyePlacement.stereoPair(viewer, screen, lensCorrection: lensCorrection, eye: eyeSize);
       left = l;
@@ -124,6 +124,73 @@ class SceneGeometry {
     _cameraWidth = fillPassthrough && !stereo ? math.max(trueWidth, coverWidth) : trueWidth;
     focalPx = (_cameraWidth / 2) / math.tan(cameraHfovDeg * math.pi / 360);
   }
+
+  /// Independent geometry mode. Not enabled by the app until both native
+  /// presentation and input adopt its scene generation together.
+  final bool cameraFrustum;
+
+  SceneGeometry._fromCameraFrustum(SceneGeometry base, double focal)
+      : eyeSize = base.eyeSize,
+        viewer = base.viewer,
+        screen = base.screen,
+        stereo = base.stereo,
+        cameraAspect = base.cameraAspect,
+        cameraHfovDeg = base.cameraHfovDeg,
+        fillPassthrough = base.fillPassthrough,
+        cameraCalibration = base.cameraCalibration,
+        lensCorrection = base.lensCorrection,
+        uiDegPerPt = base.uiDegPerPt,
+        hudDegPerPt = base.hudDegPerPt,
+        cameraFrustum = true {
+    EyePlacement monoView(EyePlacement e) => EyePlacement(
+      axis: e.axis, pxPerTan: focal, towardNoseTan: 0, left: e.left,
+      band: e.band, warp: e.warp,
+    );
+    left = monoView(base.left);
+    right = monoView(base.right);
+    focalPx = focal;
+    _cameraWidth = 2 * focal * math.tan(cameraHfovDeg * math.pi / 360);
+  }
+
+  /// Build a camera-centred scene without changing the physical lens mask.
+  /// Not a camera-only zoom. The changed focal applies to every world ray.
+  /// The caller must obtain accepted calibration and use a renderer capable
+  /// of evaluating the rays outside its finite UI buffer before activation.
+  SceneGeometry? tryCameraFrustum({required double maxScale}) {
+    final calibration = cameraCalibration;
+    if (!stereo || cameraFrustum || calibration == null ||
+        !maxScale.isFinite || maxScale < 1) {
+      return null;
+    }
+    final extents = <EyeRayBounds>[];
+    for (final isLeft in [true, false]) {
+      final e = eye(isLeft), b = band(isLeft), w = warp(isLeft);
+      if (!(b.left < e.axis.dx && b.right > e.axis.dx &&
+            b.top < e.axis.dy && b.bottom > e.axis.dy)) return null;
+      if (w != null &&
+          (![w.k1, w.k2, w.scale, w.lensPx].every((v) => v.isFinite) ||
+           w.k1 < 0 || w.k2 < 0 || w.scale <= 0 || w.lensPx <= 0 ||
+           w.axis != e.axis)) return null;
+      final p = [
+        for (final q in [b.topLeft, b.topRight, b.bottomLeft, b.bottomRight])
+          (w?.sourceFor(q) ?? q) - e.axis,
+      ];
+      if (p.any((q) => !q.dx.isFinite || !q.dy.isFinite)) return null;
+      extents.add((
+        left: p.map((q) => q.dx).reduce(math.min),
+        top: p.map((q) => q.dy).reduce(math.min),
+        right: p.map((q) => q.dx).reduce(math.max),
+        bottom: p.map((q) => q.dy).reduce(math.max),
+      ));
+    }
+    final f = calibration.coveringFocal(
+      extents, minimum: focalPx, maximum: focalPx * maxScale,
+    );
+    return f == null ? null : SceneGeometry._fromCameraFrustum(this, f);
+  }
+
+  double viewEyeOffsetM(bool isLeft) =>
+      stereo && !cameraFrustum ? (isLeft ? -viewer.interLensM / 2 : viewer.interLensM / 2) : 0;
 
   final Size eyeSize;
   final ViewerProfile viewer;
@@ -254,7 +321,7 @@ class SceneGeometry {
     final e = eye(isLeft);
     final rt = headRotation(pose)..transpose();
     // The eye sits half the lens distance to the side of the head's centre.
-    final eyeOffset = stereo ? (isLeft ? -viewer.interLensM / 2 : viewer.interLensM / 2) : 0.0;
+    final eyeOffset = viewEyeOffsetM(isLeft);
     final q = rt.transformed3(Vector3(p.x - headM.x - pose.x, p.y - headM.y - pose.y, p.z - headM.z - pose.z));
     q.x -= eyeOffset;
     if (q.z <= 0.05) return null;
