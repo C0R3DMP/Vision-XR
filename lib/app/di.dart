@@ -46,6 +46,7 @@ import 'fake_hands.dart';
 import 'hand_models.dart';
 import 'perf_governor.dart';
 import 'native_compositor.dart';
+import 'tagged_natural.dart';
 import 'perf_sweep.dart';
 
 /// Everything the shell runs on, created once at start.
@@ -162,6 +163,28 @@ class OrionRuntime {
   }
 
   int? _nativeBridgeSession;
+  // Deliberately dormant: the full app has no call to begin until native
+  // proof-bound thaw/refresh and all presentation gates are implemented.
+  late final TaggedNaturalCoordinator taggedNatural = TaggedNaturalCoordinator(
+    transaction: geometryTransaction, fence: spatialInputFence,
+    nowNs: () {
+      final us = HandClock.instance.nowNativeUs();
+      return us == null ? null : us*1000;
+    },
+    drainNative: drainNativeSpatial, bridgeSession: () => _nativeBridgeSession,
+    ready: (snapshot) {
+      final s = snapshot.scene;
+      final active = _activeViewport;
+      return !_runtimeDisposed && s is SceneGeometry && identical(s,sceneFor(s.eyeSize)) &&
+          active != null && identical(s.cameraCalibration,active) && active.epoch == snapshot.cameraEpoch &&
+          active.revision == snapshot.cameraRevision && settings.cameraVisible &&
+          requestedViewportEpoch == active.epoch && retiringViewportEpoch == 0 &&
+          compositor.taggedNaturalReady(snapshot.signature);
+    },
+    owner: compositor.taggedNaturalOwner, prepare: compositor.prepareTaggedNatural,
+    presentedScene: (tag) { presentedInputSceneTag = tag; },
+  );
+
 
   /// Native close+drain is an explicit second barrier. The real tagged
   /// compositor preparation must wait for this result. No caller activates
@@ -223,6 +246,7 @@ class OrionRuntime {
   ViewportCalibration? get _activeViewport => _viewportAllowed ? _viewport.active : null;
 
   void _cancelViewport() {
+    taggedNatural.invalidate();
     _viewportWatchdog?.cancel();
     _viewportWatchdog = null;
     final previous = _viewport.pendingEpoch;
@@ -727,6 +751,7 @@ class OrionRuntime {
     handModels.lastPressBy = () => hands.lastPinchBy;
     unawaited(handModels.apply());
     hands.decodeViewportFrame = _handInViewport;
+    compositor.onTaggedNaturalReceipt = taggedNatural.receive;
     compositor.onLiveProjection = _confirmViewport;
     compositor.onProjectionLost = _viewportRendererLost;
     compositor.onLegacyViewport = _legacyViewportPresented;
@@ -1216,6 +1241,8 @@ class OrionRuntime {
   void dispose() {
     _runtimeDisposed = true;
     fakeHands?.stop();
+    compositor.onTaggedNaturalReceipt = null;
+    taggedNatural.dispose();
     spatialInputFence.removeListener(_onSpatialInputFence);
     spatialInputFence.invalidateTagged();
     spatialInputFence.dispose();
