@@ -1,0 +1,30 @@
+# Generated Android/Flutter files
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+build/
+**/build/
+**/.gradle/
+**/.cxx/
+**/local.properties
+.idea/
+*.iml
+# Credentials and signing
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+key.properties
+**/key.properties
+*.pem
+*.key
+# Untracked packages and logs
+*.apk
+*.aab
+*.log
+*.zip
+*.tar.gz
+.DS_Store
