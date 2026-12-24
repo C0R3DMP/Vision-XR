@@ -13,6 +13,61 @@ object GyroHistory {
     private var head = 0
     private var count = 0
     private var historyEpoch = 0L
+    private var registration: Any? = null
+
+    /** A new physical sensor registration owns a new history epoch. */
+    @Synchronized
+    fun beginRegistration(owner: Any) {
+        if (registration === owner) return
+        clear()
+        registration = owner
+    }
+
+    /** A late pause from a retired registration cannot clear newer samples. */
+    @Synchronized
+    fun endRegistration(owner: Any) {
+        if (registration === owner) clear()
+    }
+
+    @Synchronized
+    fun addOwned(owner: Any, timestampNs: Long, values: FloatArray): Boolean {
+        if (registration !== owner || timestampNs <= newestNs() || timestampNs <= 0L ||
+            values.size < 3 || !values.all { it.isFinite() }) return false
+        add(timestampNs, values)
+        return true
+    }
+
+    data class CurrentPose(val timestampNs: Long, val epoch: Long)
+
+    /** Resolve the current pose and its sample timestamp atomically. A stalled
+     * sensor must not be mistaken for a live stream or extrapolated indefinitely.
+     * Configured prediction is at most 60 ms, total horizon at most 100 ms,
+     * and no prediction from a sample older than 50 ms. */
+    @Synchronized
+    fun currentPose(nowNs: Long, predictNs: Long, out: DoubleArray): CurrentPose? {
+        val newest = newestNs()
+        if (newest <= 0L || nowNs < newest || nowNs - newest > 200_000_000L) return null
+        val age = nowNs - newest
+        val lead = if (predictNs > 0 && age <= 50_000_000L) {
+            val requested = predictNs.coerceAtMost(60_000_000L)
+            (age + requested).coerceAtMost(100_000_000L)
+        } else 0L
+        // Do not extrapolate across a long gap between sensor samples.
+        val prior = if (count >= 2) t[(head - 2 + N) % N] else newest
+        val boundedLead = if (newest - prior in 1..50_000_000L) lead else 0L
+        if (!matrixAt(newest, out, boundedLead) || !out.all { it.isFinite() }) return null
+        return CurrentPose(newest, historyEpoch)
+    }
+
+    /** Old, future or gap-clamped overlay feedback is not current feedback.
+     * The strip time is rounded to microseconds; tolerate only that rounding. */
+    @Synchronized
+    fun overlayPose(timestampNs: Long, nowNs: Long, out: DoubleArray): Long? {
+        if (timestampNs <= 0L || nowNs <= 0L ||
+            (timestampNs > nowNs && timestampNs - nowNs > 500L) ||
+            nowNs - timestampNs >= 500_000_000L) return null
+        return matrixAtSource(timestampNs, out)
+    }
 
     @Synchronized
     fun add(timestampNs: Long, values: FloatArray) {
@@ -130,6 +185,7 @@ object GyroHistory {
     @Synchronized
     fun clear() {
         historyEpoch++
+        registration = null
         head = 0
         count = 0
     }
