@@ -7,6 +7,7 @@ import 'package:vector_math/vector_math_64.dart' show Vector3;
 
 import '../core/hand_geometry.dart';
 import '../core/input.dart';
+import '../core/spatial_input_fence.dart';
 import '../core/window_manager.dart';
 import '../windows/window_manager_impl.dart';
 import 'ray_caster.dart';
@@ -43,10 +44,17 @@ class SphereCapture extends PressCapture {
 /// with the window's plane, so a hand, a phone touch and the assistant all
 /// move windows the same way.
 class WindowInteraction implements RegionPointerHandler {
-  WindowInteraction({required this.windows, required this.hub, required this.scene, this.registry});
+  WindowInteraction({required this.windows, required this.hub, required this.scene, this.registry, this.inputFence});
 
   final WindowManagerImpl windows;
   final InputHub hub;
+  final SpatialInputFence? inputFence;
+  SpatialInputLease? _contactLease;
+  Object? _contactToken;
+  Duration _downStamp = Duration.zero;
+  Offset _lastContent = Offset.zero;
+  final Set<Future<bool>> _pendingCancels = {};
+  bool _cancelFailed = false;
   SceneGeometry Function() scene;
 
   /// The drawn planes and pose; without them a move falls back to angles
@@ -81,10 +89,16 @@ class WindowInteraction implements RegionPointerHandler {
   Vector3? _resizeStart;
   double _pushM = 0;
 
+  bool _admitted(SpatialInputLease? lease) =>
+      inputFence == null || inputFence!.admits(lease);
+
   @override
   void regionPointer(String windowId, WindowRegionKind kind, String? tag, PointerEvent e, Size regionSize, {Object? source}) {
+    if (e is! PointerCancelEvent && inputFence?.permits() == false) return;
     switch (e) {
       case PointerScrollEvent():
+        final lease = inputFence?.snapshot();
+        if (!_admitted(lease)) return;
         // Flutter Scrollables resolve their own signals. Only a live web
         // texture uses the dedicated generic-motion wheel path. Shizuku has
         // no wheel primitive and must not emulate one with asynchronous touches.
@@ -95,12 +109,18 @@ class WindowInteraction implements RegionPointerHandler {
           return;
         }
         GestureBinding.instance.pointerSignalResolver.register(e, (event) {
+          if (!_admitted(lease)) return;
           final signal = event as PointerScrollEvent;
           final at = _normalised(signal, regionSize);
           unawaited(windows.mouseWheel(windowId, at, signal.scrollDelta));
         });
       case PointerDownEvent():
         if (_pointer != null) return; // one press at a time
+        final lease = inputFence?.snapshot();
+        if (!_admitted(lease)) return;
+        _contactLease = lease;
+        _contactToken = Object();
+        _downStamp = e.timeStamp;
         _pointer = e.pointer;
         _regionSource = source;
         _windowId = windowId;
@@ -124,18 +144,23 @@ class WindowInteraction implements RegionPointerHandler {
           _holdTimer?.cancel();
           final pointer = e.pointer;
           _holdTimer = Timer(const Duration(milliseconds: holdGrabMs), () {
-            if (_pointer != pointer || _moved || _kind != WindowRegionKind.content) return;
+            if (!_admitted(lease) || _pointer != pointer || _moved ||
+                _kind != WindowRegionKind.content) {
+              return;
+            }
             _kind = WindowRegionKind.grab;
           });
         }
         if (kind == WindowRegionKind.content) {
           _contentDown = true;
-          windows.contentTouch(windowId, 'down', _normalised(e, regionSize));
+          _lastContent = _normalised(e, regionSize);
+          windows.contentTouch(windowId, 'down', _lastContent, ownerLease: _contactLease, contactToken: _contactToken);
         } else if (kind == WindowRegionKind.field) {
           hub.focusedText.value = TextTarget(windowId: 'shell', kind: TextTargetKind.flutterField, secure: false, placeholder: tag);
           hub.keyboardHost?.showKeyboard(hub.focusedText.value!);
         }
       case PointerMoveEvent():
+        if (!_admitted(_contactLease) || (inputFence?.legacy == false && e.timeStamp < _downStamp)) return;
         // Flutter forwards the event to every listener in its hit path. Only
         // the region that received down owns this pointer and its local space.
         if (e.pointer != _pointer || windowId != _windowId ||
@@ -152,11 +177,15 @@ class WindowInteraction implements RegionPointerHandler {
           case WindowRegionKind.resize:
             _resizeTo(windowId, e.position);
           case WindowRegionKind.content:
-            if (_contentDown) windows.contentTouch(windowId, 'move', _normalised(e, regionSize));
+            if (_contentDown) {
+              _lastContent = _normalised(e, regionSize);
+              windows.contentTouch(windowId, 'move', _lastContent, ownerLease: _contactLease, contactToken: _contactToken);
+            }
           default:
             break;
         }
       case PointerUpEvent():
+        if (!_admitted(_contactLease) || (inputFence?.legacy == false && e.timeStamp < _downStamp)) return;
         // Flutter forwards the event to every listener in its hit path. Only
         // the region that received down owns this pointer and its local space.
         if (e.pointer != _pointer || windowId != _windowId ||
@@ -164,7 +193,7 @@ class WindowInteraction implements RegionPointerHandler {
           return;
         }
         if (_kind == WindowRegionKind.content && _contentDown) {
-          windows.contentTouch(windowId, 'up', _normalised(e, regionSize), moved: _moved);
+          windows.contentTouch(windowId, 'up', _normalised(e, regionSize), moved: _moved, ownerLease: _contactLease, contactToken: _contactToken);
         } else if (_kind == WindowRegionKind.close && !_moved) {
           windows.close(windowId);
         }
@@ -176,12 +205,10 @@ class WindowInteraction implements RegionPointerHandler {
             !identical(source, _regionSource)) {
           return;
         }
-        if (_kind == WindowRegionKind.content && _contentDown) {
-          windows.contentTouch(windowId, 'cancel', _normalised(e, regionSize));
-        }
-        // A moved window stays where it was taken (no snap back): a lost
-        // hand or a second hand taking over must not throw it back.
-        _reset();
+        _lastContent = _normalised(e, regionSize);
+        // A moved window stays where it was taken (no snap back). CANCEL
+        // is not an UP, even if the content hold became a grab.
+        unawaited(cancelActive());
       default:
         break;
     }
@@ -243,6 +270,7 @@ class WindowInteraction implements RegionPointerHandler {
   /// Push and pull: the held window's distance changes by [deltaM] from
   /// where it was taken.
   void pushPull(double deltaM, {double minM = 0.4, double maxM = 6.0, double gain = 0}) {
+    if (!_admitted(_contactLease)) return;
     if (_kind != WindowRegionKind.bar && _kind != WindowRegionKind.grab) return;
     _pushM = deltaM;
     // A push or pull is a move even when the ray stays put.
@@ -258,7 +286,7 @@ class WindowInteraction implements RegionPointerHandler {
 
   /// What the press of [pointer] follows, or null when it is not on a window.
   PressCapture? captureFor(int pointer) {
-    if (_pointer != pointer) return null;
+    if (_pointer != pointer || !_admitted(_contactLease)) return null;
     switch (_kind) {
       case WindowRegionKind.bar || WindowRegionKind.grab:
         return _planeAtStart == null ? null : SphereCapture(_grabRadius);
@@ -275,10 +303,42 @@ class WindowInteraction implements RegionPointerHandler {
     return Offset(e.localPosition.dx / regionSize.width, e.localPosition.dy / regionSize.height);
   }
 
+  /// Reset local ownership before the async raw CANCEL, including after
+  /// the originating region widget is gone. Await an already-started
+  /// cancellation as part of the Flutter barrier.
+  Future<bool> cancelActive() async {
+    final id = _windowId;
+    final point = _lastContent;
+    final content = _contentDown;
+    final oldLease = _contactLease;
+    final oldToken = _contactToken;
+    _reset();
+    if (id != null && content) {
+      final result = windows.contentTouch(id, 'cancel', point, ownerLease: oldLease, contactToken: oldToken).then<bool>(
+        (_) => true, onError: (Object _, StackTrace _) => false,
+      );
+      _pendingCancels.add(result);
+      unawaited(result.then<void>((ok) {
+        if (!ok) _cancelFailed = true;
+        _pendingCancels.remove(result);
+      }));
+    }
+    while (_pendingCancels.isNotEmpty) {
+      final results = await Future.wait(_pendingCancels.toList());
+      if (results.any((ok) => !ok)) _cancelFailed = true;
+    }
+    // Failed raw cancellation is uncertain. A future explicit native
+    // barrier, not a new Dart lease alone, must resolve it.
+    return !_cancelFailed;
+  }
+
   void _reset() {
     _holdTimer?.cancel();
     _holdTimer = null;
     _pointer = null;
+    _contactLease = null;
+    _contactToken = null;
+    _downStamp = Duration.zero;
     _regionSource = null;
     _windowId = null;
     _kind = null;

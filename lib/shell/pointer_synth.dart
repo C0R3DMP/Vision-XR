@@ -9,6 +9,7 @@ import '../core/hand_geometry.dart';
 import '../core/hand_tracker.dart' show HandClock, LatencyWindow;
 import '../core/hand_tunables.dart';
 import '../core/input.dart';
+import '../core/spatial_input_fence.dart';
 import '../core/one_euro.dart';
 import '../core/window_manager.dart';
 import '../windows/window_manager_impl.dart';
@@ -39,6 +40,7 @@ class PointerSynth {
     required this.registry,
     required this.scene,
     this.interaction,
+    this.inputFence,
     HandTunables? tunables,
     int? Function()? nowUs,
   })  : tunables = tunables ?? HandTunables(),
@@ -50,6 +52,9 @@ class PointerSynth {
   SceneGeometry Function() scene;
   WindowInteraction? interaction;
   final HandTunables tunables;
+  final SpatialInputFence? inputFence;
+  bool _running = false;
+  final Map<int, ({int device, Offset last, SpatialInputLease? lease})> _assistantContacts = {};
   int? Function() nowUs;
 
   static const int handTouchDevice = 9001;
@@ -70,6 +75,8 @@ class PointerSynth {
   int events = 0;
 
   void start() {
+    if (_running) return;
+    _running = true;
     hub.hands.addListener(_onHands);
     hub.mouseActive.addListener(_onMouseOwnership);
     // The gaze cursor hovers when no hand has been seen for a moment.
@@ -77,25 +84,48 @@ class PointerSynth {
   }
 
   void stop() {
+    _running = false;
     hub.hands.removeListener(_onHands);
     hub.mouseActive.removeListener(_onMouseOwnership);
     _gazeTimer?.cancel();
     _gazeTimer = null;
     // Runtime stops this listener before HandTracker publishes empty hands.
     // End every owned contact now, or Flutter retains its hit-test owner.
+    _resetContacts();
+  }
+
+  /// The coordinator calls after admission has closed. No listener/timer
+  /// destruction, because a fresh presentation may later re-enable input.
+  bool drainSpatial(SpatialInputLease lease) {
+    final fence = inputFence;
+    if (fence == null || !fence.ownsClosed(lease)) return false;
+    _resetContacts(tagged: true, lease: lease);
+    return fence.ownsClosed(lease) && _ptrs.isEmpty && _assistantContacts.isEmpty;
+  }
+
+  void _resetContacts({bool tagged = false, SpatialInputLease? lease}) {
+    final fence = inputFence;
+    bool stillOwns() => lease == null || fence?.ownsClosed(lease) == true;
     _endScale();
-    for (final p in _ptrs.values) {
+    for (final p in _ptrs.values.toList()) {
+      if (!stillOwns()) return;
       if (p.down) _cancel(p);
     }
-    for (final device in _mouseAdded) {
+    for (final id in _assistantContacts.keys.toList()) {
+      if (!stillOwns()) return;
+      _cancelAssistant(id);
+    }
+    for (final device in _mouseAdded.toList()) {
+      if (!stillOwns()) return;
       _dispatch(PointerRemovedEvent(timeStamp: _ts, kind: PointerDeviceKind.mouse,
           device: device, position: hub.pointerPosition.value ?? Offset.zero));
     }
+    if (!stillOwns()) return;
     _mouseAdded.clear();
     _ptrs.clear();
     _owner = null;
     _mouseBoundary.clear();
-    _mouseReentry = false;
+    _mouseReentry = tagged;
     _lastHandsMs = 0;
     _lastCapture.clear();
     hub.handPointers.value = const [];
@@ -162,6 +192,7 @@ class PointerSynth {
         : current.timestampMs > previous.timestampMs);
 
   void _onMouseOwnership() {
+    if (inputFence?.permits() == false) return;
     if (!hub.mouseActive.value) {
       _rememberMouseBoundary();
       return;
@@ -185,7 +216,12 @@ class PointerSynth {
     hub.hover.value = null;
   }
 
+  bool _admitted(SpatialInputLease? lease) =>
+      inputFence == null || inputFence!.admits(lease);
+
   void _onHands() {
+    final lease = inputFence?.snapshot();
+    if (!_admitted(lease)) return;
     if (hub.mouseActive.value) {
       _rememberMouseBoundary();
       return;
@@ -193,7 +229,7 @@ class PointerSynth {
     // Block retained samples and duplicate capture times at release. Other
     // hands may acquire independently; one closed hand must not block them.
     final hands = [for (final h in hub.hands.value)
-      if (h.present && _freshAfterMouse(h)) h];
+      if (h.present && (inputFence?.acceptsCapture(h.captureUs) ?? true) && _freshAfterMouse(h)) h];
     final now = DateTime.now().millisecondsSinceEpoch;
     final seen = {for (final h in hands) h.id};
     final pointers = <HandPointer>[];
@@ -202,6 +238,7 @@ class PointerSynth {
     // pinch can see a stale owner and try to scale a vanished hand rather
     // than start its own touch.
     for (final id in _ptrs.keys.toList()) {
+      if (!_admitted(lease)) return;
       if (seen.contains(id)) continue;
       final p = _ptrs.remove(id)!;
       if (p.down) _cancel(p);
@@ -214,6 +251,7 @@ class PointerSynth {
     // The hand holding the press goes first, so its events lead.
     hands.sort((a, b) => (a.id == _owner ? 0 : 1).compareTo(b.id == _owner ? 0 : 1));
     for (final h in hands) {
+      if (!_admitted(lease)) return;
       final p = _ptrs.putIfAbsent(h.id, () => _Ptr(h.id, _freeMouseDevice())
         ..mouseWarmup = _mouseReentry
         ..mouseNeedsPinchOpen = _mouseReentry);
@@ -240,6 +278,7 @@ class PointerSynth {
         poking: p.poking,
       ));
     }
+    if (!_admitted(lease)) return;
     if (_scale != null) _updateScale();
     hub.handPointers.value = pointers;
     if (pointers.isEmpty) {
@@ -643,7 +682,7 @@ class PointerSynth {
   // Gaze -------------------------------------------------------------------
 
   void _gazeHover() {
-    if (hub.mouseActive.value) return;
+    if (inputFence?.permits() == false || hub.mouseActive.value) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastHandsMs < 400) return;
     final s = scene();
@@ -663,6 +702,10 @@ class PointerSynth {
   Duration _stamp(HandState h) => h.captureUs > 0 ? Duration(microseconds: h.captureUs) : _ts;
 
   void _dispatch(PointerEvent e) {
+    if (inputFence?.permits() == false && e is! PointerCancelEvent &&
+        e is! PointerRemovedEvent) {
+      return;
+    }
     events++;
     try {
       GestureBinding.instance.handlePointerEvent(e);
@@ -726,39 +769,66 @@ class PointerSynth {
 
   // The assistant ----------------------------------------------------------
 
-  /// A drag from the assistant: down, moves over [ms], up. Also a long
-  /// press when [from] equals [to].
+  void _cancelAssistant(int id) {
+    final contact = _assistantContacts.remove(id);
+    if (contact == null) return;
+    _dispatch(PointerCancelEvent(timeStamp: _ts, pointer: id,
+      kind: PointerDeviceKind.touch, device: contact.device, position: contact.last));
+  }
+
+  bool _ownsAssistant(int id, SpatialInputLease? lease) =>
+      _assistantContacts.containsKey(id) && _admitted(lease);
+
+  /// A drag from the assistant: every delayed movement/up owns the lease
+  /// from before DOWN. Retired gestures never synthesize a new click.
   Future<void> dragFromTo(Offset from, Offset to, int ms) async {
+    final lease = inputFence?.snapshot();
+    if (!_admitted(lease)) return;
     final hit = windows.hitTest(from, registry);
-    _pointerId++;
-    final id = _pointerId;
+    final id = ++_pointerId;
     const device = handTouchDevice + 11;
+    _assistantContacts[id] = (device: device, last: from, lease: lease);
     _dispatch(PointerDownEvent(timeStamp: _ts, pointer: id, kind: PointerDeviceKind.touch, device: device, position: from));
+    if (!_ownsAssistant(id, lease)) { _cancelAssistant(id); return; }
     hub.emitPointer(PointerDown(source: PointerSource.assistant, eyeSpace: from, hit: hit));
     final steps = (ms / 16).clamp(2, 60).round();
     var last = from;
     for (var i = 1; i <= steps; i++) {
       await Future<void>.delayed(Duration(milliseconds: ms ~/ steps));
+      if (!_ownsAssistant(id, lease)) { _cancelAssistant(id); return; }
       final f = i / steps;
       final e = 1 - (1 - f) * (1 - f);
       final p = Offset(from.dx + (to.dx - from.dx) * e, from.dy + (to.dy - from.dy) * e);
+      _assistantContacts[id] = (device: device, last: p, lease: lease);
       _dispatch(PointerMoveEvent(timeStamp: _ts, pointer: id, kind: PointerDeviceKind.touch, device: device, position: p, delta: p - last));
       last = p;
     }
+    if (!_ownsAssistant(id, lease)) { _cancelAssistant(id); return; }
+    _assistantContacts.remove(id);
     _dispatch(PointerUpEvent(timeStamp: _ts, pointer: id, kind: PointerDeviceKind.touch, device: device, position: to));
-    hub.emitPointer(PointerUp(source: PointerSource.assistant, eyeSpace: to, hit: windows.hitTest(to, registry)));
+    if (_admitted(lease)) {
+      hub.emitPointer(PointerUp(source: PointerSource.assistant, eyeSpace: to, hit: windows.hitTest(to, registry)));
+    }
   }
 
   /// A tap from the assistant or a test, at left eye px.
   void tapAt(Offset pos) {
+    final lease = inputFence?.snapshot();
+    if (!_admitted(lease)) return;
     final hit = windows.hitTest(pos, registry);
-    _pointerId++;
-    final id = _pointerId;
-    _dispatch(PointerDownEvent(timeStamp: _ts, pointer: id, kind: PointerDeviceKind.touch, device: handTouchDevice + 10, position: pos));
+    final id = ++_pointerId;
+    const device = handTouchDevice + 10;
+    _assistantContacts[id] = (device: device, last: pos, lease: lease);
+    _dispatch(PointerDownEvent(timeStamp: _ts, pointer: id, kind: PointerDeviceKind.touch, device: device, position: pos));
+    if (!_ownsAssistant(id, lease)) { _cancelAssistant(id); return; }
     hub.emitPointer(PointerDown(source: PointerSource.assistant, eyeSpace: pos, hit: hit));
     Future<void>.delayed(const Duration(milliseconds: 60), () {
-      _dispatch(PointerUpEvent(timeStamp: _ts, pointer: id, kind: PointerDeviceKind.touch, device: handTouchDevice + 10, position: pos));
-      hub.emitPointer(PointerUp(source: PointerSource.assistant, eyeSpace: pos, hit: hit));
+      if (!_ownsAssistant(id, lease)) { _cancelAssistant(id); return; }
+      _assistantContacts.remove(id);
+      _dispatch(PointerUpEvent(timeStamp: _ts, pointer: id, kind: PointerDeviceKind.touch, device: device, position: pos));
+      if (_admitted(lease)) {
+        hub.emitPointer(PointerUp(source: PointerSource.assistant, eyeSpace: pos, hit: hit));
+      }
     });
   }
 }

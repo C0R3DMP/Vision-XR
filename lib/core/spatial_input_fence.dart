@@ -36,6 +36,7 @@ final class SpatialInputFence extends ChangeNotifier {
   GeometryTag? _tag;
   Timer? _watchdog;
   int _lastNow = 0;
+  int _openedAtNs = 0;
 
   bool get legacy => _legacy;
   bool get closed => !_open || _disposed;
@@ -105,6 +106,7 @@ final class SpatialInputFence extends ChangeNotifier {
       return false;
     }
     _open = true;
+    _openedAtNs = _lastNow;
     _armWatchdog();
     if (!_open || !identical(lease, _lease)) return false;
     notifyListeners();
@@ -117,6 +119,19 @@ final class SpatialInputFence extends ChangeNotifier {
 
   bool admits(SpatialInputLease? snapshot) =>
       snapshot != null && identical(snapshot, _lease) && permits();
+
+  /// Only real samples captured after this exact thaw may start a hand
+  /// contact. No cached, future-dated, or stale camera observation qualifies.
+  bool acceptsCapture(int captureUs) {
+    if (!permits()) return false;
+    if (_legacy) return true;
+    final ns = captureUs * 1000;
+    return captureUs > 0 && ns > _openedAtNs && ns <= _lastNow &&
+        _lastNow - ns <= GeometryTransaction.liveNs;
+  }
+
+  bool ownsClosed(SpatialInputLease lease) =>
+      !_disposed && closed && identical(lease, _lease);
 
   bool permits() {
     if (_disposed || !_open) return false;

@@ -9,6 +9,7 @@ import 'hand_replay.dart';
 import 'hand_stats.dart';
 import 'hand_tunables.dart';
 import 'input.dart';
+import 'spatial_input_fence.dart';
 import 'one_euro.dart';
 import 'synthetic_hand.dart' show SynthHand;
 import 'platform/channels.dart';
@@ -35,6 +36,7 @@ class HandTracker {
     this.mount = const CameraMount(-0.044, 0.020, 0.080),
     int? Function()? nowUs,
     int Function()? passthroughLatencyMs,
+    this.inputFence,
   })  : tunables = tunables ?? HandTunables(),
         poseAtCapture = poseAtCapture ?? ((_) => null),
         fallbackPose = fallbackPose ?? (() => hub.head.value),
@@ -44,6 +46,7 @@ class HandTracker {
 
   final InputHub hub;
   final HandTunables tunables;
+  final SpatialInputFence? inputFence;
 
   /// The head pose at a capture time (elapsedRealtime microseconds), or null
   /// when unknown; [fallbackPose] is used then.
@@ -108,7 +111,7 @@ class HandTracker {
 
   // Only gate live timestamps. Replays can legitimately seek backwards.
   void ingestLive(HandFrame f) {
-    if (_liveSuspended) return;
+    if (_liveSuspended || inputFence?.acceptsCapture(f.captureUs) == false) return;
     if (f.captureUs > 0) {
       if (f.captureUs <= _lastLiveUs) {
         rejectedResults++;
@@ -129,7 +132,7 @@ class HandTracker {
       _lastLiveUs = f.captureUs;
     }
     if (f.hands.isEmpty) emptyResults++;
-    ingest(f);
+    _ingest(f);
     _liveSilence?.cancel();
     _liveSilence = null;
     if (_sub != null && _tracks.isNotEmpty) {
@@ -180,7 +183,7 @@ class HandTracker {
   void start() {
     _sub ??= HandsChannel.results().listen(
       (e) {
-        if (_liveSuspended) return;
+        if (_liveSuspended || inputFence?.permits() == false) return;
         final decode = decodeViewportFrame;
         final frame = decode == null ? HandFrame.fromChannelInView(e) : decode(e);
         if (frame != null) ingestLive(frame);
@@ -200,6 +203,13 @@ class HandTracker {
   /// Feeds one tracker result (from the channel or a replay) and publishes
   /// the hands on [InputHub.hands].
   List<HandState> ingest(HandFrame f) {
+    // Synthetic/replay input has no actual presentation lineage in tagged
+    // mode. Legacy testing/replay remains unchanged.
+    if (inputFence?.disposed == true || inputFence?.legacy == false) return const [];
+    return _ingest(f);
+  }
+
+  List<HandState> _ingest(HandFrame f) {
     frames++;
     rateHz = f.rateHz > 0 ? f.rateHz : rateHz;
     inferenceMs = f.inferenceMs > 0 ? f.inferenceMs : inferenceMs;

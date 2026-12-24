@@ -33,6 +33,7 @@ import '../shell/hand_grid_panel.dart';
 import '../shell/hand_mask.dart';
 import '../shell/interaction.dart';
 import '../shell/lens_eye.dart';
+import '../shell/mouse_input.dart';
 import '../shell/notes_panel.dart';
 import '../shell/pointer_synth.dart';
 import '../shell/presentation.dart';
@@ -103,6 +104,63 @@ class OrionRuntime {
   late final WindowInteraction interaction;
   Map<String, dynamic> display = {};
   ScreenGeometry screen = ScreenGeometry.s22Ultra;
+  SpatialInputLease? _drainingLease;
+  Future<bool>? _drainFuture;
+
+  void _onSpatialInputFence() {
+    if (!spatialInputFence.closed || _runtimeDisposed) return;
+    final lease = spatialInputFence.lease;
+    unawaited(drainFlutterSpatial(lease));
+  }
+
+  /// Await the complete Dart/local contact barrier before native prepare.
+  /// WebView scheduled work and the external executor are separately fenced
+  /// natively; this method never claims those acknowledgements.
+  Future<bool> drainFlutterSpatial(SpatialInputLease lease) {
+    if (_runtimeDisposed || !spatialInputFence.ownsClosed(lease)) {
+      return Future<bool>.value(false);
+    }
+    final pending = _drainFuture;
+    if (pending != null && identical(_drainingLease, lease)) return pending;
+    // A superseded lease still owns its in-flight raw cancel. Serialize
+    // the next drain behind it, rather than interpreting an empty map as ACK.
+    final next = (pending ?? Future<bool>.value(false)).then(
+      (_) => _performFlutterDrain(lease),
+      onError: (Object _, StackTrace _) => _performFlutterDrain(lease),
+    );
+    _drainingLease = lease;
+    _drainFuture = next;
+    unawaited(next.then<void>((_) {
+      if (identical(_drainFuture, next)) {
+        _drainFuture = null;
+        _drainingLease = null;
+      }
+    }, onError: (Object _, StackTrace _) {
+      if (identical(_drainFuture, next)) {
+        _drainFuture = null;
+        _drainingLease = null;
+      }
+    }));
+    return next;
+  }
+
+  Future<bool> _performFlutterDrain(SpatialInputLease lease) async {
+    await Future<void>.value();
+    bool owns() => !_runtimeDisposed && spatialInputFence.ownsClosed(lease);
+    if (!owns()) return false;
+    try {
+      fakeHands?.stop();
+      hands.cancelLiveContacts();
+      if (!owns() || !pointer.drainSpatial(lease)) return false;
+      if (!await interaction.cancelActive() || !owns()) return false;
+      if (!await windows.drainSpatial(lease) || !owns()) return false;
+      if (!await OrionBinding.drainPhysicalPointers(lease) || !owns()) return false;
+      return spatialInputFence.acknowledgeFlutterDrain(lease);
+    } catch (_) {
+      return false;
+    }
+  }
+
   final ValueNotifier<int?> cameraTextureId = ValueNotifier(null);
   final ValueNotifier<int> viewportChanges = ValueNotifier(0);
   final LiveViewportAdmission _viewport = LiveViewportAdmission();
@@ -430,6 +488,7 @@ class OrionRuntime {
     };
     hands = HandTracker(
       hub,
+      inputFence: spatialInputFence,
       tunables: handTunables,
       poseAtCapture: (tUs) => head.poseAt(tUs),
       fallbackPose: () => head.poseAgo(settings.cameraLatencyMs * 1000),
@@ -440,7 +499,7 @@ class OrionRuntime {
       passthroughLatencyMs: () => settings.cameraLatencyMs,
     );
     registry = RegionRegistry();
-    windows = WindowManagerImpl(input: hub, currentGaze: () => (hub.head.value.yaw, hub.head.value.pitch));
+    windows = WindowManagerImpl(input: hub, inputFence: spatialInputFence, currentGaze: () => (hub.head.value.yaw, hub.head.value.pitch));
     windows.rememberedModes.addAll(spatial.anchorModes);
     windows.onModesChanged = (modes) {
       spatial.anchorModes
@@ -451,15 +510,17 @@ class OrionRuntime {
     installWebQuality(windows, comfort, () => scene, () => screen.pixelRatio);
     windows.shellTypeHandler = ShellFieldRouter.type;
     windows.shellKeyHandler = ShellFieldRouter.key;
-    interaction = WindowInteraction(windows: windows, hub: hub, scene: () => scene, registry: registry);
+    interaction = WindowInteraction(windows: windows, hub: hub, scene: () => scene, registry: registry, inputFence: spatialInputFence);
     pointer = PointerSynth(
       hub: hub,
       windows: windows,
       registry: registry,
       scene: () => scene,
       interaction: interaction,
+      inputFence: spatialInputFence,
       tunables: handTunables,
     );
+    spatialInputFence.addListener(_onSpatialInputFence);
     hub.gazeHitResolver = () => windows.hitTest(scene.gazeCursor(true), registry);
     windows.registry = registry;
     windows.eyeSize = const Size(441, 411);
@@ -651,6 +712,10 @@ class OrionRuntime {
     String out;
     switch (verb) {
       case 'fake':
+        if (!spatialInputFence.legacy) {
+          out = 'fake hands disabled for tagged input';
+          break;
+        }
         // A synthetic hand fed live into the tracker (lib/app/fake_hands.dart).
         fakeHands ??= FakeHands(tracker: hands, windows: windows, head: () => hub.head.value, toCompositor: compositor.fakeHands)
           ..annotate = handModels.annotate
@@ -1114,9 +1179,11 @@ class OrionRuntime {
   }
 
   void dispose() {
+    _runtimeDisposed = true;
+    fakeHands?.stop();
+    spatialInputFence.removeListener(_onSpatialInputFence);
     spatialInputFence.invalidateTagged();
     spatialInputFence.dispose();
-    _runtimeDisposed = true;
     _arRetryTimer?.cancel();
     unawaited(_spatialSub?.cancel());
     _viewportWatchdog?.cancel();
@@ -1133,6 +1200,7 @@ class OrionRuntime {
     handSeg.stop();
     _keys?.cancel();
     pointer.stop();
+    unawaited(interaction.cancelActive());
     hands.stop();
     head.stop();
     windows.dispose();

@@ -65,6 +65,7 @@ class FakeHands {
   int _tUs = 0;
   TrackBuilder? _b;
   bool _tail = false;
+  int _generation = 0;
 
   /// The world point at (u, v) of a window's content (0..1, from the top
   /// left), or null when the window is not open.
@@ -139,6 +140,7 @@ class FakeHands {
   }
 
   void stop() {
+    _generation++;
     _timer?.cancel();
     _timer = null;
     _queue.clear();
@@ -146,12 +148,18 @@ class FakeHands {
 
   void _ensure() {
     if (_timer != null) return;
+    if (tracker.inputFence?.disposed == true || tracker.inputFence?.legacy == false) return;
+    _generation++;
     _b = TrackBuilder(k: tracker.drawIntrinsics(640, 480), mount: tracker.mount, hz: hz, seed: seed++, imageNoisePx: noisePx, worldNoiseM: 0.002);
     _tUs = tracker.nowUs() ?? DateTime.now().microsecondsSinceEpoch;
     _timer = Timer.periodic(const Duration(microseconds: 1000000 ~/ hz), (_) => _tick());
   }
 
   void _tick() {
+    if (tracker.inputFence?.disposed == true || tracker.inputFence?.legacy == false) {
+      stop();
+      return;
+    }
     if (_queue.isEmpty) {
       // The hand leaves the view as the model would report it: empty frames
       // past the tracker's dropout hold, so no track is left on screen.
@@ -176,7 +184,13 @@ class FakeHands {
     framesSent++;
     toCompositor?.call([for (final h in hands) h.image], _tUs);
     final tUs = _tUs;
-    void send(List<RawHand> hs) => tracker.ingest(HandFrame(
+    final generation = _generation;
+    void send(List<RawHand> hs) {
+      if (generation != _generation || tracker.inputFence?.disposed == true ||
+          tracker.inputFence?.legacy == false) {
+        return;
+      }
+      tracker.ingest(HandFrame(
           hands: hs,
           tMs: tUs ~/ 1000,
           width: 640,
@@ -187,6 +201,7 @@ class FakeHands {
           inferenceMs: 0,
           head: HeadPose(yaw: pose.yaw, pitch: pose.pitch, roll: pose.roll, x: pose.x, y: pose.y, z: pose.z, positional: pose.positional, timestampUs: tUs),
         ));
+    }
     final a = annotate;
     if (a == null || hands.isEmpty || !(annotateWhen?.call() ?? false)) {
       send(hands);
