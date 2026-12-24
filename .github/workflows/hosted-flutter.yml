@@ -1,0 +1,41 @@
+name: Vision-XR hosted Flutter checks
+on:
+  push:
+    branches: ['ci/**', 'improve/**', 'import/**']
+    paths:
+      - '**.dart'
+      - 'pubspec*'
+      - 'packages/**'
+      - 'test/**'
+      - 'tools/ci/**'
+      - '.github/workflows/hosted-flutter.yml'
+  pull_request:
+    paths:
+      - '**.dart'
+      - 'pubspec*'
+      - 'packages/**'
+      - 'test/**'
+      - 'tools/ci/**'
+      - '.github/workflows/hosted-flutter.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hosted-flutter-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  flutter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify public source boundary
+        run: python3 tools/check_source_import.py
+      - name: Verify regression gate itself
+        run: python3 tools/ci/test_compare_flutter_results.py
+      - name: Install exact Flutter SDK
+        run: bash tools/ci/install_flutter.sh
+      - name: Full Flutter tests against exact R17 baseline
+        run: bash tools/ci/run_flutter_gate.sh
