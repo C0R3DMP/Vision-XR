@@ -322,7 +322,8 @@ class OrionRuntime {
     final exact = ViewportCalibration.decodeStamp(basis);
     final now = HandClock.instance.nowNativeUs();
     if (exact == null || now == null || message['captureNs'] != exact.timestampNs ||
-        (legacy as Map)['projectionInputEpoch'] != exact.epoch.toString()) {
+        (legacy as Map)['projectionInputEpoch'] != exact.epoch.toString() ||
+        legacy['projectionInputRevision'] != exact.revision.toString()) {
       return null;
     }
     final geometry = HandInputGeometry.fromMap(message['input'] as Map<Object?, Object?>?);

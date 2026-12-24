@@ -274,12 +274,13 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     private var startedAt = 0L
     @Volatile var cameraProjection: NativeCameraProjection.Frames? = null
     @Volatile var handProjection: CalibratedHandFeed<HandFeed.Frame>? = null
-    @Volatile var onProjectionPresented: ((Long, Long) -> Unit)? = null
+    @Volatile var onProjectionPresented: ((NativeCameraProjection.Stamp) -> Unit)? = null
     @Volatile var onLegacyViewportPresented: ((Long) -> Unit)? = null
     private var legacyNoticeEpoch = 0L
     private var lastProjectionNoticeAt = 0L
     private var lastProjectionNoticeEpoch = 0L
     private var camNs = 0L
+    private val latchedCameraStamp = NativeCameraProjection.Latched()
     private var frameProjection: NativeCameraProjection? = null
     @Volatile private var committedProjectionEpoch = 0L
     private var periodNs = 16_666_667L
@@ -1414,6 +1415,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             uiGeometryGeneration = 0L
             uiPoseNs = 0L
             uiSourcePose.clear()
+            latchedCameraStamp.clear()
             uiPoseWatchdog.reset()
             recProgram = 0
             recLocProg = 0
@@ -1493,6 +1495,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             retiredCam = cam
             cam = n
             camNs = 0L
+            latchedCameraStamp.clear()
             nextCam = null
         }
         // Latch the newest finished frames.
@@ -1518,12 +1521,19 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             hasCam = c.latched > 0 && (params.nativeCamera || debugCam != null)
         }
         val owner = cameraProjection
-        val capturedProjection = if (hasCam && debugCam == null) owner?.find(camNs) else null
+        if (debugCam != null || !hasCam) {
+            latchedCameraStamp.clear()
+        } else if (newCam) {
+            latchedCameraStamp.capture(owner, c, camNs)
+        }
+        val capturedStamp = if (hasCam && debugCam == null) latchedCameraStamp.current(owner, c) else null
+        val capturedProjection = capturedStamp?.basis?.projection
         val arrivalNow = SystemClock.elapsedRealtimeNanos()
         val request = if (debugCam == null) params.requestedProjectionEpoch else 0L
-        val handFrame = handProjection?.latest()
-        val cameraEpoch = if (capturedProjection != null) owner?.epochOf(camNs, capturedProjection) ?: 0L else 0L
-        val handEpoch = handFrame?.lens?.epoch ?: 0L
+        val handFrame = handProjection?.latestActive { it.owner == null || it.owner.isActive() }
+        val cameraEpoch = if (capturedStamp != null && owner?.isCurrent(capturedStamp) == true) capturedStamp.basis.epoch else 0L
+        val cameraRevision = if (cameraEpoch > 0L) capturedStamp?.basis?.revision ?: 0L else 0L
+        val handEpoch = handFrame?.lens?.takeIf { it.revision == cameraRevision }?.epoch ?: 0L
         val handNs = handFrame?.captureNs ?: 0L
         committedProjectionEpoch = ProjectionFreshness.committed(
             request, params.acceptedProjectionEpoch, params.retiringProjectionEpoch,
@@ -1627,7 +1637,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                     PoseMath.headFromSensor(mT, displayRotation, params.rollSign, hT)
                     PoseMath.source(hT, hNow, sOv)
                 }
-                handsOn = prepareHands(params, hasCam, newCam, displayRotation, nowNs, maskFrame, freshOverlay?.worldHints ?: emptyWorldHints)
+                handsOn = prepareHands(params, hasCam, newCam, displayRotation, nowNs, cameraRevision, maskFrame, freshOverlay?.worldHints ?: emptyWorldHints)
                 // In camera mode the native mask also draws the pointer.
                 overlayNow = maskProgram > 0 && hands.tun.enabled && prepareOverlay(params, freshOverlay)
             } else {
@@ -1667,7 +1677,8 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         drawEyes(params, cameraVisible, uiVisible, mask && maskProgram > 0, handsOn)
         endGpuTimer(q, mask)
         // Main can retire a session while the GPU commands are being built.
-        if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch) return
+        if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch ||
+            (frameProjection != null && (cameraProjection !== owner || owner?.isCurrent(capturedStamp) != true))) return
         val s0 = System.nanoTime()
         if (fail == "egl" || !EGL14.eglSwapBuffers(display, window)) {
             autoOff("eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}", session.request)
@@ -1695,21 +1706,19 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         // or a pending texture. Do not turn this acknowledgement into UI work
         // at display rate. Recheck after the main-thread hop.
         val projection = frameProjection
-        val projectionOwner = cameraProjection
-        val frameTimestamp = camNs
-        if (newCam && projection != null && projectionOwner != null && frameTimestamp > 0 &&
-                committedProjectionEpoch > 0) {
-            val cameraEpoch = projectionOwner.epochOf(frameTimestamp, projection)
-            if (cameraEpoch > 0 && (cameraEpoch != lastProjectionNoticeEpoch
+        if (newCam && projection != null && capturedStamp != null && owner != null &&
+                projection === capturedStamp.basis.projection && committedProjectionEpoch == capturedStamp.basis.epoch) {
+            val stampedEpoch = capturedStamp.basis.epoch
+            if (owner.isCurrent(capturedStamp) && (stampedEpoch != lastProjectionNoticeEpoch
                     || t1 - lastProjectionNoticeAt >= 100_000_000L)) {
                 lastProjectionNoticeAt = t1
-                lastProjectionNoticeEpoch = cameraEpoch
+                lastProjectionNoticeEpoch = stampedEpoch
                 main.post {
                     if (state == State.ON && renderSessions.isCurrent(session) &&
-                            foreground.permits(session.lifecycle) && cameraProjection === projectionOwner &&
-                            p?.requestedProjectionEpoch == cameraEpoch && committedProjectionEpoch == cameraEpoch &&
-                            projectionOwner.epochOf(frameTimestamp, projection) == cameraEpoch) {
-                        onProjectionPresented?.invoke(cameraEpoch, frameTimestamp)
+                            foreground.permits(session.lifecycle) && cameraProjection === owner &&
+                            p?.requestedProjectionEpoch == stampedEpoch && committedProjectionEpoch == stampedEpoch &&
+                            owner.isCurrent(capturedStamp)) {
+                        onProjectionPresented?.invoke(capturedStamp)
                     }
                 }
             }
@@ -2160,7 +2169,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     /** Moves the hands to the shown camera frame and fills the mask's uniforms; true when a hand is drawn. */
     private val emptyWorldHints = FloatArray(0)
     private fun prepareHands(params: Params, hasCam: Boolean, newCam: Boolean, displayRotation: Int, nowNs: Long,
-        frameSnapshot: HandFeed.Frame?, worldHints: FloatArray): Boolean {
+        cameraRevision: Long, frameSnapshot: HandFeed.Frame?, worldHints: FloatArray): Boolean {
         val t = hands.tun
         if (!t.enabled) {
             maskState = "off"
@@ -2185,7 +2194,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val c0 = System.nanoTime()
         // The read-back is taken only once its fence has passed (never waited on).
         if (framesSinceSample >= 2 && hands.collectSamples()) colourMs.add((System.nanoTime() - c0) / 1e6)
-        hands.prepare(camCaptureNs, map, displayRotation, params.rollSign, nowNs, committedProjectionEpoch, frameSnapshot, worldHints)
+        hands.prepare(camCaptureNs, map, displayRotation, params.rollSign, nowNs, committedProjectionEpoch, if (committedProjectionEpoch > 0L) cameraRevision else 0L, frameSnapshot, worldHints)
         maskState = "on"
         // The mask is redrawn only when its inputs changed: a new camera frame
         // (the hands are carried to it), a new hand frame or other hands, or
