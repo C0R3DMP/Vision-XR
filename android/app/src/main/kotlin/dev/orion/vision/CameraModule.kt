@@ -181,7 +181,7 @@ class CameraModule(
         textures,
         hands,
         status = { statusSink?.success(it) },
-        onFailure = { reason -> main.post { fallBack(reason) } },
+        onFailure = { reason -> fallBack(reason) },
         projectionFrames = cameraProjection,
         foreground = foreground,
     ).also {

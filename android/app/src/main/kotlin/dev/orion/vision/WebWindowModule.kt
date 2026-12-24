@@ -1,8 +1,11 @@
 package dev.orion.vision
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.app.Presentation
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -19,6 +22,7 @@ import android.view.ViewGroup
 import android.view.ViewConfiguration
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -27,6 +31,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -44,16 +50,26 @@ import java.io.ByteArrayOutputStream
  * texture, so Dart draws the page in both eyes like any other widget. Input
  * is dispatched to the WebView as MotionEvents and key events, text goes in
  * through JavaScript, and screenshots come from the presentation window.
- * Everything here is our own content, so no permission is needed.
+ * Web microphone access requires both explicit site consent and the Android permission.
  */
 class WebWindowModule(
     private val activity: FlutterActivity,
     private val textures: TextureRegistry,
     messenger: BinaryMessenger,
+    private val androidDialogAvailable: () -> Boolean,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val windows = HashMap<String, WebWindow>()
     private var sink: EventChannel.EventSink? = null
+    private val microphoneGate = WebMicrophoneGate<PermissionRequest>()
+    val microphoneDialogOutstanding: Boolean get() = microphoneGate.androidDialogOutstanding
+
+    fun onMicrophonePermissionResult(granted: Boolean) = microphoneGate.androidResult(granted)
+
+    fun stopMicrophoneRequests() = microphoneGate.stop()
+
+    private fun hasMicrophonePermission(): Boolean =
+        ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     init {
         MethodChannel(messenger, "orion/web").setMethodCallHandler { call, result ->
@@ -112,17 +128,17 @@ class WebWindowModule(
                 w.dispose(); windows.remove(w.id); result.success(null)
             }
             "navigate" -> {
-                w.webView.loadUrl(args["url"] as String); result.success(null)
+                w.cancelMicrophoneRequest(); w.webView.loadUrl(args["url"] as String); result.success(null)
             }
             "back" -> {
                 if (w.webView.canGoBack()) {
-                    w.webView.goBack(); result.success(true)
+                    w.cancelMicrophoneRequest(); w.webView.goBack(); result.success(true)
                 } else {
                     result.success(false)
                 }
             }
             "reload" -> {
-                w.webView.reload(); result.success(null)
+                w.cancelMicrophoneRequest(); w.webView.reload(); result.success(null)
             }
             "touch" -> {
                 w.touch(args["action"] as String, (args["x"] as Number).toFloat(), (args["y"] as Number).toFloat())
@@ -167,14 +183,17 @@ class WebWindowModule(
 
     fun resume() {
         for (w in windows.values) if (!w.disposed) w.webView.onResume()
+        microphoneGate.resume()
     }
 
     fun pause() {
+        microphoneGate.pause()
         for (w in windows.values) if (!w.disposed) w.webView.onPause()
         CookieManager.getInstance().flush()
     }
 
     fun dispose() {
+        microphoneGate.stop()
         for (w in windows.values) w.dispose()
         windows.clear()
     }
@@ -310,6 +329,7 @@ class WebWindowModule(
 
             webView.webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    cancelMicrophoneRequest()
                     captureFence.navigate()
                     emit(this@WebWindow, mapOf("id" to id, "event" to "started", "url" to url))
                 }
@@ -351,6 +371,16 @@ class WebWindowModule(
                 }
             }
             webView.webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    askMicrophone(request)
+                }
+
+                override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                    if (microphoneRequest !== request) return
+                    microphoneGate.cancel(request, notify = false)
+                    clearMicrophoneRequest(request)
+                }
+
                 override fun onProgressChanged(view: WebView, newProgress: Int) {
                     emit(this@WebWindow, mapOf("id" to id, "event" to "progress", "progress" to newProgress))
                 }
@@ -358,6 +388,79 @@ class WebWindowModule(
                 override fun onReceivedTitle(view: WebView, title: String?) {
                     emit(this@WebWindow, mapOf("id" to id, "event" to "title", "title" to title, "url" to view.url))
                 }
+            }
+        }
+
+        private var microphoneRequest: PermissionRequest? = null
+        private var microphoneConsent: AlertDialog? = null
+
+        fun cancelMicrophoneRequest() {
+            val request = microphoneRequest ?: return
+            microphoneGate.cancel(request)
+            clearMicrophoneRequest(request)
+        }
+
+        private fun clearMicrophoneRequest(request: PermissionRequest) {
+            if (microphoneRequest !== request) return
+            microphoneRequest = null
+            val dialog = microphoneConsent
+            microphoneConsent = null
+            try { dialog?.dismiss() } catch (_: Exception) {}
+        }
+
+        private fun replyMicrophone(request: PermissionRequest, allow: Boolean) {
+            // A WebView renderer can die or cancel just before the host reply.
+            // Never let a retired renderer turn a permission decision into an app crash.
+            try {
+                if (allow) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                else request.deny()
+            } catch (_: Exception) {}
+        }
+
+        private fun askMicrophone(request: PermissionRequest) {
+            val origin = try { WebMicOrigin.of(request.origin.toString()) } catch (_: Exception) { null }
+            fun eligible(): Boolean = try {
+                !disposed && windows[id] === this@WebWindow &&
+                    !activity.isFinishing && !activity.isDestroyed &&
+                    WebMicOrigin.eligible(request.origin.toString(), webView.url,
+                        request.resources, PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+            } catch (_: Exception) { false }
+            if (origin == null || microphoneRequest != null || !eligible() ||
+                !androidDialogAvailable()) {
+                replyMicrophone(request, false)
+                return
+            }
+            microphoneRequest = request
+            if (!microphoneGate.begin(request, ::eligible) { allowed ->
+                    clearMicrophoneRequest(request)
+                    // Recheck the OS permission at the point of delivery.
+                    // No video, unknown resources or native assistant are enabled.
+                    replyMicrophone(request, allowed && hasMicrophonePermission())
+                }) return
+
+            try {
+                microphoneConsent = AlertDialog.Builder(activity)
+                    .setTitle("Website microphone")
+                    .setMessage("Allow $origin to use the microphone? This is for the website, not the voice assistant.")
+                    .setNegativeButton("Deny") { _, _ ->
+                        microphoneGate.consent(request, false, false) { false }
+                    }
+                    .setPositiveButton("Allow") { _, _ ->
+                        microphoneConsent = null
+                        microphoneGate.consent(request, true, hasMicrophonePermission()) {
+                            if (!androidDialogAvailable()) false else try {
+                                ActivityCompat.requestPermissions(activity,
+                                    arrayOf(Manifest.permission.RECORD_AUDIO), MIC_PERMISSION_REQUEST)
+                                true
+                            } catch (_: Exception) { false }
+                        }
+                    }
+                    .setOnCancelListener {
+                        microphoneGate.consent(request, false, false) { false }
+                    }
+                    .show()
+            } catch (_: Exception) {
+                microphoneGate.cancel(request)
             }
         }
 
@@ -608,6 +711,7 @@ class WebWindowModule(
 
         fun dispose(rendererGone: Boolean = false) {
             if (disposed) return
+            cancelMicrophoneRequest()
             disposed = true
             captureFence.dispose()
             cancelScheduled(sendCancel = false)
@@ -628,6 +732,7 @@ class WebWindowModule(
     }
 
     companion object {
+        internal const val MIC_PERMISSION_REQUEST = 7002
         private const val TAG = "OrionWeb"
 
         /**

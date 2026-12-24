@@ -81,9 +81,9 @@ class ArCameraConfig {
 /// 4. ('auto') the texture has the CPU image's shape, so the hand points
 ///    and the passthrough are the same picture; then 4:3, which sees about
 ///    a third more vertically (hands low in the view, close hands);
-/// 5. the most texture pixels;
-/// 6. no depth sensor, a fixed [fps] rather than a range up to 60 (less
-///    work), the CPU image nearest [cpuWidth] wide.
+/// 5. no depth sensor and a maximum of [fps] rather than a range up to 60;
+///    once coverage shape and usable stream size match, avoid extra work;
+/// 6. the most texture pixels, then CPU image nearest [cpuWidth] wide.
 ArCameraConfig? chooseArConfig(
   List<ArCameraConfig> configs, {
   String aspect = 'auto',
@@ -112,9 +112,9 @@ ArCameraConfig? chooseArConfig(
         if (smallCpuImage) -(x.imageW - cpuWidth).abs(),
         if (aspect == 'auto') b(x.sameAspect),
         if (aspect == 'auto') b(x.textureIs43),
-        x.texturePixels,
         b(!x.depth),
         b(x.fpsMax == fps),
+        x.texturePixels,
         -(x.imageW - cpuWidth).abs(),
       ];
   c.sort((a, z) {
