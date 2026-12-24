@@ -10,6 +10,7 @@ import '../core/settings.dart';
 import '../core/viewport_calibration.dart';
 import '../shell/scene.dart';
 import 'perf_sweep.dart' show PerfOverrides;
+import 'tagged_natural.dart';
 
 /// The Dart side of the native passthrough compositor: turns it on and off,
 /// hands it each eye's geometry, and reads its figures for Settings >
@@ -34,6 +35,11 @@ class NativeCompositorClient extends ChangeNotifier {
           lastProjectionReceipt = null;
           onLegacyViewport?.call(retired);
         }
+      } else if (call.method == 'taggedNaturalPresented') {
+        final receipt = TaggedNaturalWire.receipt(call.arguments);
+        if (receipt != null && active && nativeCamera && !_leaving && !debugCameraOn) {
+          onTaggedNaturalReceipt?.call(receipt);
+        }
       } else if (call.method == 'projectionPresented') {
         final stamp = ViewportCalibration.decodeStamp(call.arguments);
         final before = lastProjectionReceipt;
@@ -54,6 +60,7 @@ class NativeCompositorClient extends ChangeNotifier {
   void Function(CameraStamp)? onLiveProjection;
   void Function(int)? onLegacyViewport;
   VoidCallback? onProjectionLost;
+  void Function(TaggedReceipt)? onTaggedNaturalReceipt;
 
   /// A file that counts native starts not yet seen running; three in a row
   /// (a crash at start each time) and native mode is not tried again until
@@ -188,6 +195,31 @@ class NativeCompositorClient extends ChangeNotifier {
       _blocked = true;
       await _settleLeave('error: $e', evenIfInactive: true);
     }
+  }
+
+  bool taggedNaturalReady(String signature) => active && nativeCamera &&
+      !debugCameraOn && !_leaving && !_busy && _queuedSync == null &&
+      signature.isNotEmpty && _sentSig == signature;
+
+  Future<TaggedNaturalOwner?> taggedNaturalOwner(String signature) async {
+    if (!taggedNaturalReady(signature)) return null;
+    final lifetime = epoch;
+    try {
+      final raw = await _ch.invokeMethod<Object?>('taggedNaturalOwner');
+      return lifetime == epoch && taggedNaturalReady(signature) ?
+          TaggedNaturalWire.owner(raw) : null;
+    } catch (_) { return null; }
+  }
+
+  Future<bool> prepareTaggedNatural(String signature, TaggedPrepare request) async {
+    if (!taggedNaturalReady(signature) || TaggedNaturalWire.request(TaggedNaturalWire.encode(request)) != request) return false;
+    final lifetime = epoch;
+    try {
+      final raw = await _ch.invokeMethod<Object?>('prepareTaggedNatural',
+          TaggedNaturalWire.encode(request));
+      return lifetime == epoch && taggedNaturalReady(signature) &&
+          TaggedNaturalWire.prepared(raw,request);
+    } catch (_) { return false; }
   }
 
   /// The hand mask's tunables (HandTunables.ncOcclusionConfig), sent when

@@ -8,6 +8,8 @@ import 'package:orion_glass/orion_glass.dart';
 
 import '../app/di.dart';
 import '../app/native_compositor.dart';
+import '../app/tagged_natural.dart';
+import '../core/geometry_strip.dart';
 import '../app/perf_sweep.dart';
 import 'stable_backdrop.dart';
 import '../core/hand_tracker.dart' show HandClock;
@@ -145,12 +147,17 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) rt.head.start();
+    if (state == AppLifecycleState.resumed) {
+      rt.head.start();
+    } else {
+      rt.taggedNatural.invalidate();
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    rt.taggedNatural.invalidate();
     _hudTimer?.cancel();
     _cmdSub?.cancel();
     rt.comfort.removeListener(_onComfort);
@@ -195,6 +202,7 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
   /// (`spatial:set passthrough=native`), and hands it the scene's geometry
   /// when that changes.
   Object? _compositorKey;
+  TaggedNaturalScene? _taggedScene;
   void _syncCompositor(SceneGeometry scene, Size screenLogical, double dpr) {
     // Not before the shell has started: the start screen covers the pose
     // strip, which the compositor reads as a failure (found on the emulator
@@ -207,6 +215,20 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
         rt.spatial.ncFlipCam, rt.spatial.ncFlipUi, PerfOverrides.lensPass, rt.compositor.epoch, projectionEpoch, retiringEpoch);
     if (key == _compositorKey) return;
     _compositorKey = key;
+    final calibration = scene.cameraCalibration;
+    _taggedScene = null;
+    if (want && scene.stereo && !scene.cameraFrustum && calibration != null &&
+        rt.cameraMode == 'arcore' && rt.settings.cameraVisible &&
+        retiringEpoch == 0 && projectionEpoch == calibration.epoch) {
+      final params = NativeCompositorClient.paramsFor(scene,
+        dpr: dpr, nativeCamera: true, rollSign: rt.spatial.rollSign,
+        camLatencyMs: rt.settings.cameraLatencyMs.toDouble(),
+        predictMs: rt.spatial.ncPredictMs, flipCam: rt.spatial.ncFlipCam,
+        flipUi: rt.spatial.ncFlipUi, environmentMode: rt.settings.environmentMode,
+        requestedProjectionEpoch: projectionEpoch, retiringProjectionEpoch: retiringEpoch,
+      );
+      _taggedScene = TaggedNaturalScene(scene,params.toString(),calibration.epoch,calibration.revision);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _compositorKey != key) return;
       unawaited(rt.compositor.sync(
@@ -237,6 +259,10 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
   void _sendNativeHands(SceneGeometry scene, HeadPose pose) {
     final nc = rt.compositor;
     unawaited(nc.handMask(rt.perf.nativeOcclusionConfig()));
+    if (rt.taggedNatural.requested) {
+      nc.overlay(poseUs: pose.timestampUs, cursors: const [], rings: const [], hints: const []);
+      return;
+    }
     if (!rt.perf.nativeOcclusion) return;
     final o = NativeOverlay.build(
       scene: scene,
@@ -297,7 +323,7 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
               child: (mouse) => TouchRemap(
               eyeWidth: stereo ? eyeSize.width : full.width * 2,
               child: AnimatedBuilder(
-                animation: Listenable.merge([_headPaced, rt.windows, rt.cameraTextureId, rt.settings, rt.viewer, rt.perf, PerfOverrides.changed, rt.compositor, rt.viewportChanges]),
+                animation: Listenable.merge([_headPaced, rt.windows, rt.cameraTextureId, rt.settings, rt.viewer, rt.perf, PerfOverrides.changed, rt.compositor, rt.viewportChanges, rt.taggedNatural]),
                 builder: (context, _) {
                   _countFrame();
                   PerfSweep.countBuild();
@@ -310,11 +336,17 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
                   // once (the scene is cached until something changes).
                   final scene = rt.sceneFor(eyeSize);
                   _syncCompositor(scene, nativeLayout ? screen : full, MediaQuery.devicePixelRatioOf(context));
+                  final sceneForTag = nativeLayout && !virtualEnvironment && rt.compositor.nativeCamera &&
+                      !rt.compositor.debugCameraOn && !PerfOverrides.oneEye && PerfOverrides.passthrough
+                      ? _taggedScene : null;
+                  rt.taggedNatural.observe(sceneForTag);
+                  final taggedCursor = nativeLayout && rt.taggedNatural.requested;
+                  final suppressTaggedPointer = rt.taggedNatural.requested && rt.spatialInputFence.closed;
                   // The compositor draws the camera: Flutter draws none.
                   final nativeCam = nativeLayout && rt.compositor.cameraNative;
                   // And the hands in front of the windows, with the pointer
                   // in front of them.
-                  final handsInFront = rt.perf.nativeOwnsPointer(
+                  final handsInFront = !rt.taggedNatural.requested && rt.perf.nativeOwnsPointer(
                     nativeCamera: !virtualEnvironment && nativeCam,
                     maskRunning: rt.compositor.handsInFront,
                   );
@@ -325,6 +357,9 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
                     final t = DateTime.now().microsecondsSinceEpoch / 1e6;
                     pose = pose.copyWith(yaw: pose.yaw + 0.1745 * math.sin(2 * math.pi * 0.5 * t));
                   }
+                  final geometryTag = nativeLayout && pose.timestampUs > 0 &&
+                      pose.timestampUs <= GeometryStrip.max48
+                      ? rt.taggedNatural.tagFor(sceneForTag) : null;
                   // The late rotation warp of the passthrough (sync=warp).
                   final ptPose = rt.head.warpPassthrough ? rt.head.passthroughPose(rt.settings.cameraLatencyMs * 1000) : null;
                   rt.warpStats.add(pose, ptPose);
@@ -392,7 +427,7 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
                         maskPredictor: _maskPredictor,
                         segMask: rt.handTunables.occlusionSegment ? rt.handSeg.mask : null,
                         segGrow: rt.handTunables.occlusionSegGrow,
-                        compositorDrawsPointer: handsInFront,
+                        compositorDrawsPointer: handsInFront || suppressTaggedPointer,
                         separateHeadLockedCursor: separateHeadLockedCursor,
                       );
                   // One eye: the room and windows, the head-locked bars, the
@@ -419,7 +454,7 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
                           // settles by itself; `spatial:set hint=on` shows it.
                           if (rt.spatial.hint) TrackingHint(isLeft: left, scene: scene, state: rt.head.state, failure: () => rt.head.failure),
                           Positioned.fill(child: handsLayer(left)),
-                          Positioned.fill(child: MouseCursorLayer(router: mouse, scene: scene, isLeft: left)),
+                          if (!suppressTaggedPointer) Positioned.fill(child: MouseCursorLayer(router: mouse, scene: scene, isLeft: left)),
                         ],
                       ),
                       ),
@@ -465,9 +500,9 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
                                 children: [
                                   Positioned.fill(child: RepaintBoundary(child: eye(left, native: true))),
                                   Positioned.fill(child: handsLayer(left,
-                                    separateHeadLockedCursor: virtualEnvironment,
+                                    separateHeadLockedCursor: virtualEnvironment || taggedCursor,
                                   )),
-                                  Positioned.fill(child: MouseCursorLayer(router: mouse, scene: scene, isLeft: left)),
+                                  if (!suppressTaggedPointer) Positioned.fill(child: MouseCursorLayer(router: mouse, scene: scene, isLeft: left)),
                                 ],
                               ),
                             ),
@@ -500,13 +535,14 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
                                       ),
                                     ),
                                   if (rt.spatial.hint) TrackingHint(isLeft: left, scene: scene, state: rt.head.state, failure: () => rt.head.failure),
-                                  if (virtualEnvironment) Positioned.fill(
+                                  if ((virtualEnvironment || taggedCursor) && !suppressTaggedPointer) Positioned.fill(
                                     child: HeadLockedHandCursorLayer(scene: scene, isLeft: left, hub: rt.hub),
                                   ),
-                                  Positioned.fill(child: MouseCursorLayer(router: mouse, scene: scene, isLeft: left, locked: true)),
+                                  if (!suppressTaggedPointer) Positioned.fill(child: MouseCursorLayer(router: mouse, scene: scene, isLeft: left, locked: true)),
                                   if (left) Positioned(left: 0, bottom: 0, child: PoseStrip(
                                     sensorUs: pose.timestampUs,
                                     seq: PoseStrip.frameSeq(rt.compositor.seq++, virtualEnvironment: virtualEnvironment),
+                                    geometryGeneration: geometryTag?.generation,
                                   )),
                                 ],
                               ),
