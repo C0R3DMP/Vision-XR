@@ -133,6 +133,7 @@ class ArCamera(
     private var fpsAt = 0L
     private var seq = 0L
     private var lastTs = 0L
+    private val updateRetry = ArUpdateRetry()
     @Volatile private var lastFrameAt = 0L
     @Volatile private var firstFrameSeen = false
     @Volatile var trackingState = "stopped"
@@ -243,6 +244,8 @@ class ArCamera(
                 main.post { done(null, "camera start cancelled") }
                 return@post
             }
+            updateRetry.reset()
+            lastTs = 0L
             try {
                 if (!glReady) {
                     renderer.init()
@@ -372,6 +375,8 @@ class ArCamera(
         "rotation" to uprightRotation, "view" to intrinsics?.get("view"),
         "mode" to "arcore", "fps" to fps, "frames" to frames, "renderMs" to renderMs, "updateMs" to updateMs,
         "cpuMs" to cpuMs, "tracking" to trackingState, "failure" to failure,
+        "updateErrors" to updateRetry.total, "consecutiveUpdateErrors" to updateRetry.consecutive,
+        "lastUpdateError" to updateRetry.lastError,
         "slowSwaps" to renderer.slowSwaps, "swapAsync" to PassthroughRenderer.swapAsync,
         "clock" to lastClockChoice, "clockProbe" to clockProbe, "native" to (nativeTarget != null),
         "width" to outW, "height" to outH, "texture" to listOf(landscapeW(), landscapeH()),
@@ -385,7 +390,7 @@ class ArCamera(
             // rule fired before any frame, and the whole session ran on
             // CameraX with the recording on Flutter's path at 3 fps).
             val limit = if (firstFrameSeen) 4000L else 15000L
-            if (!paused && SystemClock.elapsedRealtime() - lastFrameAt > limit) {
+            if (!paused && !updateRetry.terminal && SystemClock.elapsedRealtime() - lastFrameAt > limit) {
                 onFailure("no arcore frame for ${limit / 1000} s")
                 return
             }
@@ -397,6 +402,11 @@ class ArCamera(
         override fun run() {
             if (!running || paused || !foreground.visible()) return
             val s = session ?: return
+            val owner = startTicket.get()
+            val ticket = foreground.ticket()
+            if (updateRetry.terminal) return
+            fun ownsLoop() = running && !paused &&
+                owner == startTicket.get() && foreground.permits(ticket)
             try {
                 val t0 = System.nanoTime()
                 val frame = s.update()
@@ -405,6 +415,7 @@ class ArCamera(
                 if (frame.timestamp != 0L && frame.timestamp != lastTs) {
                     lastTs = frame.timestamp
                     onFrame(frame)
+                    updateRetry.processedFrame()
                     // The camera's hint session (PerfHints): this frame's work
                     // on the GL thread, once the prep thread exists too.
                     val hints = PerfHints.forActivity(activity)
@@ -418,21 +429,32 @@ class ArCamera(
                         hints.reportCamera(System.nanoTime() - t0)
                     }
                 } else {
-                    // No new camera frame yet: look again in 4 ms.
-                    if (running && !paused) gl.postDelayed(this, 4)
+                    // Avoid polling a 30 fps camera 250 times a second.
+                    if (ownsLoop()) gl.postDelayed(this, if ((active?.fpsRange?.upper ?: 30) <= 30) 8L else 4L)
                     return
                 }
             } catch (e: Throwable) {
-                if (running && !paused) {
-                    if (e is com.google.ar.core.exceptions.CameraNotAvailableException || e is com.google.ar.core.exceptions.FatalException) {
-                        running = false
-                        invalidateHandOwner()
-                        main.post { onFailure("update: ${e.javaClass.simpleName}") }
-                        return
-                    }
+                if (!ownsLoop()) return
+                val kind = e.javaClass.simpleName
+                val fatal = e is com.google.ar.core.exceptions.CameraNotAvailableException ||
+                    e is com.google.ar.core.exceptions.FatalException || e is Error
+                val delay = updateRetry.failure(kind, fatal)
+                if (updateRetry.consecutive == 1 || delay < 0) {
+                    android.util.Log.w(TAG, "ARCore frame processing failed ($kind), retry=$delay", e)
                 }
+                if (delay < 0) {
+                    invalidateHandOwner()
+                    // Do not set running=false: pause/stop must still retire the session.
+                    val count = updateRetry.consecutive
+                    main.post {
+                        if (ownsLoop()) onFailure("update: $kind after $count failures")
+                    }
+                } else {
+                    gl.postDelayed(this, delay)
+                }
+                return
             }
-            if (running && !paused) gl.post(this)
+            if (ownsLoop()) gl.post(this)
         }
     }
 
@@ -763,6 +785,7 @@ class ArCamera(
                 cameraProjection = null
                 resumeForeground(s, ticket)
                 if (!paused) {
+                    updateRetry.processedFrame()
                     lastFrameAt = SystemClock.elapsedRealtime()
                     firstFrameSeen = false
                     gl.removeCallbacks(loop)

@@ -18,3 +18,11 @@ jobs:
           /tmp/latest_ready_frame_test
       - name: Host Kotlin and Java regression tests
         run: bash tools/run_host_regressions.sh
+      - name: Headless GLES eye coverage regression
+        env:
+          MESA_SHADER_CACHE_DISABLE: "true"
+          LIBGL_ALWAYS_SOFTWARE: "true"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri
+          python3 tools/test_vr_lens_coverage.py

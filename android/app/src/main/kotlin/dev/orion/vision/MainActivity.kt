@@ -38,7 +38,7 @@ class MainActivity : FlutterActivity() {
     private var thermalNotice = false
     private var workPaused = false
 
-    // Critical suspension is synchronous. Activity.onPause may follow later,
+    // Thermal suspension is synchronous. Activity.onPause may follow later,
     // but must not stop the same modules a second time (or restart them).
     private fun pauseWork() {
         if (workPaused) return
@@ -49,15 +49,19 @@ class MainActivity : FlutterActivity() {
         if (::webWindows.isInitialized) webWindows.pause()
     }
     private val thermalListener = android.os.PowerManager.OnThermalStatusChangedListener { status ->
-        if (thermalForeground && status >= android.os.PowerManager.THERMAL_STATUS_CRITICAL) suspendForHeat()
+        // A phone is worn directly against the face in XR. Do not wait
+        // for critical throttling after a severe status is reported.
+        if (thermalForeground && status >= android.os.PowerManager.THERMAL_STATUS_SEVERE) suspendForHeat(status)
     }
 
-    private fun suspendForHeat() {
+    private fun suspendForHeat(status: Int) {
         if (!thermalForeground || thermalNotice) return
         thermalNotice = true
+        android.util.Log.w(TAG, "THERMAL_SUSPEND status=$status (intentional, not an exception)")
         android.widget.Toast.makeText(this, "Orion paused: phone too hot. Remove the headset and let the phone cool before reopening.", android.widget.Toast.LENGTH_LONG).show()
         // Stop expensive work before waiting for the lifecycle callback.
         // Reopening while hot is blocked again by onResume.
+        if (::webWindows.isInitialized) webWindows.stopMicrophoneRequests()
         pauseWork()
         if (!moveTaskToBack(true)) finish()
     }
@@ -72,7 +76,7 @@ class MainActivity : FlutterActivity() {
 
         camera = CameraModule(this, textures, messenger)
         head = HeadSensors(this, messenger)
-        webWindows = WebWindowModule(this, textures, messenger)
+        webWindows = WebWindowModule(this, textures, messenger) { permissionResult == null }
         shizuku = ShizukuModule(this, textures, messenger)
         audio = AudioModule(this, messenger)
         perf = PerfHints(this, messenger)
@@ -335,6 +339,11 @@ class MainActivity : FlutterActivity() {
             result.success(true)
             return
         }
+        // Do not overlap the separate web microphone permission dialog.
+        if (::webWindows.isInitialized && webWindows.microphoneDialogOutstanding) {
+            result.success(false)
+            return
+        }
         permissionResult?.success(false)
         permissionResult = result
         ActivityCompat.requestPermissions(this, missing.toTypedArray(), PERMISSION_REQUEST)
@@ -346,7 +355,11 @@ class MainActivity : FlutterActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == PERMISSION_REQUEST) {
+        if (requestCode == WebWindowModule.MIC_PERMISSION_REQUEST && ::webWindows.isInitialized) {
+            val granted = permissions.size == 1 && permissions[0] == Manifest.permission.RECORD_AUDIO &&
+                grantResults.size == 1 && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            webWindows.onMicrophonePermissionResult(granted)
+        } else if (requestCode == PERMISSION_REQUEST) {
             val camera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
             permissionResult?.success(camera)
             permissionResult = null
@@ -355,6 +368,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= 30) logLastProcessExit()
         // Only senders holding DUMP (adb's shell, not other apps) can drive the assistant this way.
         ContextCompat.registerReceiver(this, commandReceiver, IntentFilter("${packageName}.COMMAND"), "android.permission.DUMP", null, ContextCompat.RECEIVER_EXPORTED)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -373,13 +387,26 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {}
     }
 
+    /** Local diagnostic only: no crash contents, microphone, URLs or uploads. */
+    @androidx.annotation.RequiresApi(30)
+    private fun logLastProcessExit() {
+        try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            val last = am.getHistoricalProcessExitReasons(packageName, 0, 1).firstOrNull() ?: return
+            android.util.Log.i(TAG, "PRIOR_PROCESS_EXIT reason=${last.reason} status=${last.status} time=${last.timestamp}")
+        } catch (_: RuntimeException) {
+            // Historical exit information is not guaranteed on every device.
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         thermalForeground = true
         thermalNotice = false
         powerManager.addThermalStatusListener(mainExecutor, thermalListener)
-        if (powerManager.currentThermalStatus >= android.os.PowerManager.THERMAL_STATUS_CRITICAL) {
-            suspendForHeat()
+        val status = powerManager.currentThermalStatus
+        if (status >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
+            suspendForHeat(status)
             return
         }
         workPaused = false
@@ -394,6 +421,11 @@ class MainActivity : FlutterActivity() {
         powerManager.removeThermalStatusListener(thermalListener)
         pauseWork()
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (::webWindows.isInitialized) webWindows.stopMicrophoneRequests()
+        super.onStop()
     }
 
     override fun onDestroy() {

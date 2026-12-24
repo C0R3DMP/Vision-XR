@@ -31,14 +31,14 @@ test=android/app/src/test
 javac_cmd=(java --module jdk.compiler/com.sun.tools.javac.Main)
 mkdir "$work/java"
 "${javac_cmd[@]}" -cp "$junit_cp" -d "$work/java" \
-  "$main/java/dev/orion/vision"/{ProjectionFreshness,CompositorForeground,HeadSensorGate,SustainedFrameCadence,HiddenCameraCadence}.java \
-  "$test/java/dev/orion/vision"/{ProjectionFreshnessTest,CompositorForegroundTest,HeadSensorGateTest,SustainedFrameCadenceTest}.java
+  "$main/java/dev/orion/vision"/{ProjectionFreshness,CompositorForeground,HeadSensorGate,SustainedFrameCadence,HiddenCameraCadence,ArUpdateRetry}.java \
+  "$test/java/dev/orion/vision"/{ProjectionFreshnessTest,CompositorForegroundTest,HeadSensorGateTest,SustainedFrameCadenceTest,ArUpdateRetryTest}.java
 java -cp "$work/java:$junit_cp" org.junit.runner.JUnitCore \
   dev.orion.vision.ProjectionFreshnessTest dev.orion.vision.CompositorForegroundTest \
-  dev.orion.vision.HeadSensorGateTest dev.orion.vision.SustainedFrameCadenceTest
+  dev.orion.vision.HeadSensorGateTest dev.orion.vision.SustainedFrameCadenceTest dev.orion.vision.ArUpdateRetryTest
 java -cp "$compiler_cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect \
   -classpath "$cache/kotlin-stdlib-2.3.20.jar:$junit_cp:$cache/annotations-13.0.jar" \
-  -d "$work/pose-tests.jar" "$main/kotlin/dev/orion/vision"/{GyroHistory,PoseMath,UiSourcePose}.kt \
-  "$test/kotlin/dev/orion/vision/UiSourcePoseTest.kt"
+  -d "$work/pose-tests.jar" "$main/kotlin/dev/orion/vision"/{GyroHistory,PoseMath,UiSourcePose,WebMicrophoneGate}.kt \
+  "$test/kotlin/dev/orion/vision"/{UiSourcePoseTest,GyroRegistrationTest,WebMicrophoneGateTest}.kt
 java -cp "$work/pose-tests.jar:$cache/kotlin-stdlib-2.3.20.jar:$junit_cp" \
-  org.junit.runner.JUnitCore dev.orion.vision.UiSourcePoseTest
+  org.junit.runner.JUnitCore dev.orion.vision.UiSourcePoseTest dev.orion.vision.GyroRegistrationTest dev.orion.vision.WebMicrophoneGateTest

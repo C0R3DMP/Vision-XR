@@ -2510,8 +2510,11 @@ void main() {
     float r2 = dot(d, d) / (uLensPx * uLensPx);
     float f = uScale * (1.0 + uK1 * r2 + uK2 * r2 * r2);
     s = uLensAxis + d * f;
-    if (s.x < 0.0 || s.y < 0.0 || s.x > uEye.x || s.y > uEye.y) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
   }
+  // A 360-degree environment has a valid ray even outside the finite UI
+  // texture. Preserve the real optical mask and the existing camera path.
+  bool inEye = s.x >= 0.0 && s.y >= 0.0 && s.x <= uEye.x && s.y <= uEye.y;
+  if (uLens == 1 && !inEye && uEnvironmentState == 0) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
   vec3 e = vec3((s.x - uAxis.x) / uF, -(s.y - uAxis.y) / uF, 1.0);
   vec3 c = environmentColor(e);
   if (uEnvironmentState == 0 && uHasCam == 1) {
@@ -2534,7 +2537,8 @@ void main() {
         c = w.rgb + c * (1.0 - w.a);
       }
     }
-    if (!(s.x >= uStrip.x && s.x <= uStrip.z && s.y >= uStrip.y && s.y <= uStrip.w)) {
+    if ((uEnvironmentState == 0 || (inEye && s.x < uEye.x && s.y < uEye.y)) &&
+        !(s.x >= uStrip.x && s.x <= uStrip.z && s.y >= uStrip.y && s.y <= uStrip.w)) {
       vec4 h = texture(uUi, uiUv(vec2(uEyeX0 + s.x, uEye.y + s.y)));
       c = h.rgb + c * (1.0 - h.a);
     }
@@ -2662,8 +2666,11 @@ void main() {
     float r2 = dot(d, d) / (uLensPx * uLensPx);
     float f = uScale * (1.0 + uK1 * r2 + uK2 * r2 * r2);
     s = uLensAxis + d * f;
-    if (s.x < 0.0 || s.y < 0.0 || s.x > uEye.x || s.y > uEye.y) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
   }
+  // A 360-degree environment has a valid ray even outside the finite UI
+  // texture. Preserve the real optical mask and the existing camera path.
+  bool inEye = s.x >= 0.0 && s.y >= 0.0 && s.x <= uEye.x && s.y <= uEye.y;
+  if (uLens == 1 && !inEye && uEnvironmentState == 0) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
   vec3 e = vec3((s.x - uAxis.x) / uF, -(s.y - uAxis.y) / uF, 1.0);
   vec3 cam = environmentColor(e);
   float hand = 0.0;
@@ -2694,7 +2701,8 @@ void main() {
     }
     // The hand in front of the windows it is nearer than.
     c = mix(c, cam, handWorld);
-    if (!(s.x >= uStrip.x && s.x <= uStrip.z && s.y >= uStrip.y && s.y <= uStrip.w)) {
+    if ((uEnvironmentState == 0 || (inEye && s.x < uEye.x && s.y < uEye.y)) &&
+        !(s.x >= uStrip.x && s.x <= uStrip.z && s.y >= uStrip.y && s.y <= uStrip.w)) {
       vec4 h = texture(uUi, uiUv(vec2(uEyeX0 + s.x, uEye.y + s.y)));
       // And in front of the head-locked bars.
       c = mix(h.rgb + c * (1.0 - h.a), c, hand);
@@ -2702,7 +2710,8 @@ void main() {
   }
   // The pointer only inside its own box (the derivative outside the branch).
   float aa = max(fwidth(s.x), 1e-3);
-  if (uOverlay == 1 && s.x >= uOvBox.x && s.y >= uOvBox.y && s.x <= uOvBox.z && s.y <= uOvBox.w) c = overlay(c, s, aa);
+  if (uOverlay == 1 && (uEnvironmentState == 0 || inEye) &&
+      s.x >= uOvBox.x && s.y >= uOvBox.y && s.x <= uOvBox.z && s.y <= uOvBox.w) c = overlay(c, s, aa);
   o = vec4(c, 1.0);
 }
 """

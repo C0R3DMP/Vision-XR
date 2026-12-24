@@ -57,6 +57,17 @@ void main() {
       expect(chooseArConfig(list, cpuWidth: 1280)!.index, 1);
     });
 
+    test('avoid extra depth or a faster sensor range after coverage and stream size qualify', () {
+      final list = [
+        _c(0, 640, 480, 1920, 1080, fmax: 60),
+        _c(1, 640, 480, 1920, 1080, depth: true),
+        _c(2, 640, 480, 1280, 720),
+      ];
+      expect(chooseArConfig(list)!.index, 2);
+      // The hotter mode remains available if it is the only usable choice.
+      expect(chooseArConfig([list.first])!.index, 0);
+    });
+
     test('configs parse from the module', () {
       final c = ArCameraConfig.fromMap({'index': 3, 'imageW': 640, 'imageH': 480, 'textureW': 1920, 'textureH': 1080, 'fpsMin': 30, 'fpsMax': 30, 'cameraId': '0'})!;
       expect(c.toString(), '#3 texture 1920x1080 image 640x480 30-30 fps');
