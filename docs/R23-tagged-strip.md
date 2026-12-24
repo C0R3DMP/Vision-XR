@@ -11,7 +11,10 @@ Native samples all six cells of the *latched* texture, decodes the first four
 only for recognized V1, and keeps the original four-cell exclusion rectangle
 for V1. For tagged V2, both display and recording reserve six cells. Tagged
 UI is blocked from legacy compositing, even for malformed V2; corrupt data
-after a tagged frame cannot implicitly re-enable it. No new geometry can
+after a tagged frame cannot implicitly re-enable it. Every newly latched UI
+requires a valid legacy decode to present in legacy mode; zero legacy pose
+still permits head-locked UI as before. V2 magic has a distant bit pattern
+from V1. Future tagged mode must also disable legacy admission explicitly. No new geometry can
 become active through this path. Actual prepare, exact frame/owner matching,
 EGL presentation receipts, and input/lifecycle barriers are still required.
 

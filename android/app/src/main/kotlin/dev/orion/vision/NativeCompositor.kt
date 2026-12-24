@@ -266,6 +266,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     private val uiPoseWatchdog = UiPoseWatchdog()
     private var uiSeq = -1L
     private var uiTagged = false
+    private var uiLegacyVisible = false
     private var uiGeometryGeneration = 0L
     private val uiStripCells: Int get() = if (uiTagged) GeometryStrip.V2_CELLS else GeometryStrip.V1_CELLS
     private var lastUiAt = 0L
@@ -1368,6 +1369,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             loadedEnvironment = null
             uiSeq = -1L
             uiTagged = false
+            uiLegacyVisible = false
             uiGeometryGeneration = 0L
             uiPoseNs = 0L
             uiSourcePose.clear()
@@ -1500,6 +1502,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         // its replacement strip cannot be decoded. Never reuse a mismatched pose.
         if (newUi) {
             uiPoseNs = 0L
+            uiLegacyVisible = false
             uiGeometryGeneration = 0L
         }
         if (newUi && fail == "strip") {
@@ -1559,7 +1562,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         // Keep latching the real camera for tracking/calibration in VR, but
         // never sample its colors (including the hands' real pixels).
         val cameraVisible = params.environmentMode.showsCamera && hasCam
-        val uiVisible = u != null && u.latched > 0 && !uiTagged && uiGeometryGeneration == 0L && params.environmentMode.allowsUi(uiSeq)
+        val uiVisible = u != null && u.latched > 0 && uiLegacyVisible && !uiTagged && uiGeometryGeneration == 0L && params.environmentMode.allowsUi(uiSeq)
         selectEnvironment(params.environmentMode)
         var handsOn = false
         var overlayNow = false
@@ -1783,6 +1786,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         }
         badStrip = 0
         uiTagged = decoded.generation > 0L
+        uiLegacyVisible = GeometryStrip.allowsLegacyUi(decoded)
         uiSeq = decoded.sequence.toLong()
         uiGeometryGeneration = decoded.generation
         uiPoseNs = decoded.poseUs * 1000

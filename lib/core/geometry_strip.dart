@@ -5,7 +5,7 @@ final class GeometryStrip {
   static const max48 = 0xFFFFFFFFFFFF;
   static const virtualBit = 0x800000;
   static const magicV1 = 0x5AC33C;
-  static const magicV2 = 0x5AC33D;
+  static const magicV2 = 0xA53CC3;
   static const v1Cells = 4;
   static const v2Cells = 6;
 

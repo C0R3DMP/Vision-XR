@@ -4,7 +4,7 @@ package dev.orion.vision;
 final class GeometryStrip {
     static final int WORD = 0xFFFFFF;
     static final int MAGIC_V1 = 0x5AC33C;
-    static final int MAGIC_V2 = 0x5AC33D;
+    static final int MAGIC_V2 = 0xA53CC3;
     static final int V1_CELLS = 4;
     static final int V2_CELLS = 6;
 
@@ -33,6 +33,10 @@ final class GeometryStrip {
         long generation = v2 ? ((long) cells[5] << 24) | cells[4] : 0;
         if (v2 && (poseUs == 0 || generation == 0)) return null;
         return new Frame(poseUs, cells[3], generation);
+    }
+
+    static boolean allowsLegacyUi(Frame frame) {
+        return frame != null && frame.generation == 0;
     }
 
     // Until the exact EGL geometry/input handoff is active, even malformed V2

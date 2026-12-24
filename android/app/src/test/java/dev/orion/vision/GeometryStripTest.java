@@ -24,6 +24,7 @@ public class GeometryStripTest {
             assertEquals(Integer.parseInt(v[1], 16), f.sequence);
             assertEquals(Long.parseLong(v[2], 16), f.generation);
             assertTrue(GeometryStrip.isTagged(cells));
+            assertFalse(GeometryStrip.allowsLegacyUi(f));
             count++;
         }
         assertEquals(4, count);
@@ -38,6 +39,7 @@ public class GeometryStripTest {
         assertEquals(0x80004d, f.sequence);
         assertEquals(0L, f.generation);
         assertFalse(GeometryStrip.isTagged(legacy));
+        assertTrue(GeometryStrip.allowsLegacyUi(f));
     }
 
     @Test public void malformedTaggedStripIsNotLegacy() {
@@ -49,7 +51,9 @@ public class GeometryStripTest {
         }) {
             assertNull(GeometryStrip.decode(invalid, true));
             assertTrue(GeometryStrip.isTagged(invalid));
+            assertFalse(GeometryStrip.allowsLegacyUi(GeometryStrip.decode(invalid, true)));
         }
         assertNull(GeometryStrip.decode(new int[]{0,1,0,0,1,0}, true));
+        assertFalse(GeometryStrip.allowsLegacyUi(null));
     }
 }
