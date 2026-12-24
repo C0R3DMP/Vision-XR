@@ -24,6 +24,13 @@ run_tests "$base" "$tmp/r17.jsonl"
 cd "$root"
 flutter pub get --enforce-lockfile
 git diff --exit-code -- pubspec.lock
+# A fresh checkout needs package configs for every retained package that
+# root analysis covers, including the detached assistant reference package.
+# These packages have no tracked lockfiles; do not modify root dependencies.
+for package in packages/orion_glass packages/orion_assistant; do
+  (cd "$package"; flutter pub get)
+done
+git diff --exit-code -- pubspec.lock
 flutter analyze
 run_tests "$root" "$tmp/current.jsonl"
 python3 "$ci_dir/compare_flutter_results.py" "$tmp/r17.jsonl" "$tmp/current.jsonl"
