@@ -117,3 +117,52 @@ for name, shader_src in variants.items():
     assert case(prog, (115, 90), 2) == (60,120,180,255), name
     assert case(prog, (125, 90), 2) == (0,0,0,255), name
     print(name, "passed: virtual overflow filled, optical band and real-camera bounds preserved")
+
+# Use the real six-cell read shader with a Mesa EGLImage-backed external
+# texture. Synthetic RGBA source is not a hardware-buffer/phone test.
+get_proc = e("eglGetProcAddress", P, C.c_char_p)
+def ext(name, ret, *args):
+    addr = get_proc(name.encode())
+    assert addr, name
+    return C.CFUNCTYPE(ret, *args)(addr)
+
+g("glActiveTexture", None, U)(0x84C0)
+source = U()
+out = U()
+external = U()
+fbo = U()
+for item in (source, out, external):
+    g("glGenTextures", None, I, P)(1, C.byref(item))
+# Exact six words across the same fixture used by Dart and Java tests.
+fixture = pathlib.Path(__file__).resolve().parents[1] / "test/fixtures/geometry_strip_v2.tsv"
+words = [int(w, 16) for w in fixture.read_text().splitlines()[2].split()[3:]]
+rgba = [c for word in words for c in (word >> 16, (word >> 8) & 255, word & 255, 255)]
+gen = g("glBindTexture", None, U, U)
+gen(0x0DE1, source.value)
+for pname in (0x2801, 0x2800):
+    g("glTexParameteri", None, U, U, I)(0x0DE1, pname, 0x2600)
+g("glTexImage2D", None, U, I, I, I, I, I, U, U, P)(0x0DE1, 0, 0x8058, 6, 1, 0, 0x1908, 0x1401, (C.c_ubyte * 24)(*rgba))
+image = ext("eglCreateImageKHR", P, P, P, U, P, P)(dpy, ctx, 0x30B1, P(source.value), (I * 1)(0x3038))
+assert image
+gen(0x8D65, external.value)
+for pname in (0x2801, 0x2800):
+    g("glTexParameteri", None, U, U, I)(0x8D65, pname, 0x2600)
+ext("glEGLImageTargetTexture2DOES", None, U, P)(0x8D65, image)
+gen(0x0DE1, out.value)
+g("glTexImage2D", None, U, I, I, I, I, I, U, U, P)(0x0DE1, 0, 0x8058, 6, 1, 0, 0x1908, 0x1401, None)
+g("glGenFramebuffers", None, I, P)(1, C.byref(fbo))
+g("glBindFramebuffer", None, U, U)(0x8D40, fbo.value)
+g("glFramebufferTexture2D", None, U, U, U, U, I)(0x8D40, 0x8CE0, 0x0DE1, out.value, 0)
+assert g("glCheckFramebufferStatus", U, U)(0x8D40) == 0x8CD5
+strip = program(literal("STRIP_FRAGMENT"))
+g("glUseProgram", None, U)(strip)
+g("glUniform1i", None, I, I)(g("glGetUniformLocation", I, U, C.c_char_p)(strip, b"uUi"), 0)
+coords = [c for i in range(6) for c in ((i + .5) / 6, .5)]
+g("glUniform2fv", None, I, I, P)(g("glGetUniformLocation", I, U, C.c_char_p)(strip, b"uCell"), 6, (F * 12)(*coords))
+g("glViewport", None, I, I, I, I)(0, 0, 6, 1)
+g("glDrawArrays", None, U, I, I)(4, 0, 3)
+pixels = (C.c_ubyte * 24)()
+g("glReadPixels", None, I, I, I, I, U, U, P)(0, 0, 6, 1, 0x1908, 0x1401, pixels)
+assert g("glGetError", U)() == 0
+assert list(pixels) == rgba, (list(pixels), rgba)
+print("six-cell external texture strip: exact RGBA readback")

@@ -143,7 +143,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     private var stripProgram = 0
     private var stripFbo = 0
     private var stripTex = 0
-    private val stripPixels: ByteBuffer = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder())
+    private val stripPixels: ByteBuffer = ByteBuffer.allocateDirect(GeometryStrip.V2_CELLS * 4).order(ByteOrder.nativeOrder())
     private var choreographer: Choreographer? = null
     @Volatile private var running = false
     private var loopTicket = 0L
@@ -265,6 +265,9 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     private val uiSourcePose = UiSourcePose()
     private val uiPoseWatchdog = UiPoseWatchdog()
     private var uiSeq = -1L
+    private var uiTagged = false
+    private var uiGeometryGeneration = 0L
+    private val uiStripCells: Int get() = if (uiTagged) GeometryStrip.V2_CELLS else GeometryStrip.V1_CELLS
     private var lastUiAt = 0L
     private var startedAt = 0L
     @Volatile var cameraProjection: NativeCameraProjection.Frames? = null
@@ -752,7 +755,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         GLES30.glUniform1i(loc("uTwoEyes"), if (e1 != null) 1 else 0)
         GLES30.glUniform2f(loc("uWShift"), wL, wR)
         GLES30.glUniform2f(loc("uHShift"), g.hudShiftPx(e0.focal, true), g.hudShiftPx(e0.focal, false))
-        GLES30.glUniform4f(loc("uStrip"), 0f, params.eyeH - STRIP_CELL - 1, STRIP_CELL * 4 + 1, params.eyeH)
+        GLES30.glUniform4f(loc("uStrip"), 0f, params.eyeH - STRIP_CELL - 1, STRIP_CELL * uiStripCells + 1, params.eyeH)
         recHudCut.fill(-10f)
         mask?.hudCut?.let { System.arraycopy(it, 0, recHudCut, 0, minOf(8, it.size)) }
         GLES30.glUniform4fv(loc("uHudCut"), 2, recHudCut, 0)
@@ -1225,9 +1228,9 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         }
-        // The pose strip's 4 x 1 read target.
+        // Six-cell read target. V1 ignores the final two pixels.
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, stripTex)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 4, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, GeometryStrip.V2_CELLS, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
         val fbo = IntArray(1)
         GLES30.glGenFramebuffers(1, fbo, 0)
         stripFbo = fbo[0]
@@ -1364,6 +1367,8 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             environmentTex = 0
             loadedEnvironment = null
             uiSeq = -1L
+            uiTagged = false
+            uiGeometryGeneration = 0L
             uiPoseNs = 0L
             uiSourcePose.clear()
             uiPoseWatchdog.reset()
@@ -1493,7 +1498,10 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val displayRotation = activity.orionDisplay?.rotation ?: Surface.ROTATION_90
         // With each new texture, retire the preceding texture's pose even if
         // its replacement strip cannot be decoded. Never reuse a mismatched pose.
-        if (newUi) uiPoseNs = 0L
+        if (newUi) {
+            uiPoseNs = 0L
+            uiGeometryGeneration = 0L
+        }
         if (newUi && fail == "strip") {
             uiSeq = -1L
             badStrip++
@@ -1551,7 +1559,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         // Keep latching the real camera for tracking/calibration in VR, but
         // never sample its colors (including the hands' real pixels).
         val cameraVisible = params.environmentMode.showsCamera && hasCam
-        val uiVisible = u != null && u.latched > 0 && params.environmentMode.allowsUi(uiSeq)
+        val uiVisible = u != null && u.latched > 0 && !uiTagged && uiGeometryGeneration == 0L && params.environmentMode.allowsUi(uiSeq)
         selectEnvironment(params.environmentMode)
         var handsOn = false
         var overlayNow = false
@@ -1728,10 +1736,9 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     }
 
     /**
-     * Reads the pose strip of the newest Flutter frame: four cells of 4 x 4
-     * logical px at the bottom left of the surface (ShellScreen draws them):
-     * a magic colour, the sensor time in microseconds (24 bits, then 24
-     * more) and the frame number.
+     * Reads the four legacy or six tagged cells of 4 x 4 logical px from
+     * the bottom left of the actual latched Flutter texture. V2 is decoded
+     * but not visible until the presentation transaction is integrated.
      */
     private fun readStrip(params: Params) {
         // Do not carry a previous frame's camera-free marker across a
@@ -1739,23 +1746,25 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         uiSeq = -1L
         val u = ui ?: return
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, stripFbo)
-        GLES30.glViewport(0, 0, 4, 1)
+        GLES30.glViewport(0, 0, GeometryStrip.V2_CELLS, 1)
         GLES30.glUseProgram(stripProgram)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, uiTex)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(stripProgram, "uUi"), 0)
-        val cells = FloatArray(8)
-        for (i in 0 until 4) {
+        val cells = FloatArray(GeometryStrip.V2_CELLS * 2)
+        for (i in 0 until GeometryStrip.V2_CELLS) {
             val xPx = (STRIP_CELL * i + STRIP_CELL / 2) * params.dpr
             val yPx = (2 * params.eyeH - STRIP_CELL / 2) * params.dpr
             cells[i * 2] = xPx / u.width
             val v = yPx / u.height
             cells[i * 2 + 1] = if (params.flipUi) 1 - v else v
         }
-        GLES30.glUniform2fv(GLES30.glGetUniformLocation(stripProgram, "uCell"), 4, cells, 0)
-        drawQuad(stripProgram, 0f, 0f, 4f, 1f)
+        GLES30.glUniform2fv(GLES30.glGetUniformLocation(stripProgram, "uCell"), GeometryStrip.V2_CELLS, cells, 0)
+        drawQuad(stripProgram, 0f, 0f, GeometryStrip.V2_CELLS.toFloat(), 1f)
+        // A failed read must not decode bytes left by the preceding latch.
         stripPixels.clear()
-        GLES30.glReadPixels(0, 0, 4, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, stripPixels)
+        for (i in 0 until GeometryStrip.V2_CELLS * 4) stripPixels.put(i, 0.toByte())
+        GLES30.glReadPixels(0, 0, GeometryStrip.V2_CELLS, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, stripPixels)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         fun cell(i: Int): Int {
             val r = stripPixels.get(i * 4).toInt() and 0xff
@@ -1763,16 +1772,20 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             val b = stripPixels.get(i * 4 + 2).toInt() and 0xff
             return (r shl 16) or (g shl 8) or b
         }
-        val magic = cell(0)
-        if (magic != STRIP_MAGIC) {
+        val rgb = IntArray(GeometryStrip.V2_CELLS) { cell(it) }
+        val decoded = GeometryStrip.decode(rgb, true)
+        if (decoded == null) {
+            // Keep a previous V2 blocked if the next strip is corrupt.
+            uiTagged = uiTagged || GeometryStrip.isTagged(rgb)
             badStrip++
             badStripTotal++
             return
         }
         badStrip = 0
-        val tUs = (cell(2).toLong() shl 24) or cell(1).toLong()
-        uiSeq = cell(3).toLong()
-        uiPoseNs = tUs * 1000
+        uiTagged = decoded.generation > 0L
+        uiSeq = decoded.sequence.toLong()
+        uiGeometryGeneration = decoded.generation
+        uiPoseNs = decoded.poseUs * 1000
     }
 
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -1915,7 +1928,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             }
             // The pose strip sits in the left eye's head-locked layer, bottom left.
             if (i == 0) {
-                GLES30.glUniform4f(loc("uStrip"), 0f, params.eyeH - STRIP_CELL - 1, STRIP_CELL * 4 + 1, params.eyeH)
+                GLES30.glUniform4f(loc("uStrip"), 0f, params.eyeH - STRIP_CELL - 1, STRIP_CELL * uiStripCells + 1, params.eyeH)
             } else {
                 GLES30.glUniform4f(loc("uStrip"), -10f, -10f, -10f, -10f)
             }
@@ -2421,9 +2434,8 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             return prog
         }
 
-        /** The pose strip: cell size (logical px) and the first cell's colour. */
+        /** The pose strip cell size (logical px). */
         const val STRIP_CELL = 4f
-        const val STRIP_MAGIC = 0x5AC33C
 
         const val VERTEX = """#version 300 es
 in vec2 aPos;
@@ -2439,7 +2451,7 @@ void main() {
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 uniform samplerExternalOES uUi;
-uniform vec2 uCell[4];
+uniform vec2 uCell[6];
 in vec2 vP;
 out vec4 o;
 void main() {
