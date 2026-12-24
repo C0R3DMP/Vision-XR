@@ -1,0 +1,7 @@
+# R35: deterministic desktop landmark reference gate
+
+R34's hosted JVM gate failed unchanged `HandModelsJvmParityTest.landmarkModelsMatch` at 15.140000288318447 px on the reference crop (threshold <0.05 px). This is the optional QNN landmark model's desktop ONNX Runtime 1.22 CPU parity check; the default Android CPU build uses lm-mp2. There is no production renderer, model, Android execution-provider, or preprocessing change in this revision.
+
+The hash-verified original model and PNG produced the same normalized float32 input on all comparisons. Actual default ONNX Runtime 1.22 on two AVX512-VNNI hosts matched both original SimCC tensors bit-for-bit. With QEMU x86_64 Haswell (AVX2, no VNNI), the identical model, input, and ORT 1.22 reproduced the exact 15.140000288318447 px failure twice. With only the official `session.x64quantprecision=1` setting, it returned the exact original SimCC buffers twice, mean 0.000228273809519968 px, max 0.0005238281249830834 px. ORT's [version 1.22 session configuration header](https://github.com/microsoft/onnxruntime/blob/v1.22.0/include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h) documents the U8S8 saturation mitigation for AVX2/AVX512 hosts without VNNI.
+
+Enable that precision mode only for the lm-r2 int8 desktop reference test. Preserve the original fixture, model, strict threshold, and every other parity check. This corrects the cross-host verification configuration, not the optional Android NPU backend. Device tracking and thermal performance remain physical-device tests.

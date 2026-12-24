@@ -21,11 +21,21 @@ import java.nio.FloatBuffer
  */
 class HandModelsJvmParityTest {
     private val env = OrtEnvironment.getEnvironment()
-    private fun session(path: String, threads: Int = 2): OrtSession = env.createSession(
+    private fun session(
+        path: String,
+        threads: Int = 2,
+        preciseQuantizedX64: Boolean = false,
+    ): OrtSession = env.createSession(
         File(path).readBytes(),
         OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
             addConfigEntry("session.intra_op.allow_spinning", "0")
+            if (preciseQuantizedX64) {
+                // ORT 1.22's U8S8 x86 AVX2/AVX512 non-VNNI matmul can saturate.
+                // Use ORT's precise U8U8 path for this cross-host reference check.
+                // The original <0.05 px assertion and input/model remain unchanged.
+                addConfigEntry("session.x64quantprecision", "1")
+            }
         },
     )
 
@@ -170,7 +180,7 @@ class HandModelsJvmParityTest {
         // fp32 model's 0.1 px), so its parity is checked on the reference's own crop, and the Kotlin crop's effect
         // is printed, not asserted.
         run {
-            val s = session("$qnn/lm_r2_int8.onnx")
+            val s = session("$qnn/lm_r2_int8.onnx", preciseQuantizedX64 = true)
             val a = HandCrops.affine(c[0], c[1], side, 256)
             val want = lm.getJSONObject("r2").getJSONObject("int8").getJSONArray("image_pts")
             fun diff(x: FloatArray): Pair<Double, Double> {
