@@ -2911,10 +2911,12 @@ void main() {
     float f = uScale * (1.0 + uK1 * r2 + uK2 * r2 * r2);
     s = uLensAxis + d * f;
   }
-  // A 360-degree environment has a valid ray even outside the finite UI
-  // texture. Preserve the real optical mask and the existing camera path.
+  // Camera rays and the finite UI texture have independent bounds. The
+  // optical band above still applies; the real camera must pass its own
+  // source-UV and forward-ray tests. Retain the old camera-mode UI boundary
+  // so expanding camera coverage cannot expand the interactive UI region.
   bool inEye = s.x >= 0.0 && s.y >= 0.0 && s.x <= uEye.x && s.y <= uEye.y;
-  if (uLens == 1 && !inEye && uEnvironmentState == 0) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  bool uiRegion = uLens != 1 || inEye || uEnvironmentState != 0;
   vec3 e = vec3((s.x - uAxis.x) / uF, -(s.y - uAxis.y) / uF, 1.0);
   vec3 c = environmentColor(e);
   if (uEnvironmentState == 0 && uHasCam == 1) {
@@ -2928,7 +2930,7 @@ void main() {
       }
     }
   }
-  if (uHasUi == 1) {
+  if (uHasUi == 1 && uiRegion) {
     vec3 ew = uSUi * e;
     if (ew.z > 0.01) {
       vec2 pw = proj(ew);
@@ -3067,10 +3069,12 @@ void main() {
     float f = uScale * (1.0 + uK1 * r2 + uK2 * r2 * r2);
     s = uLensAxis + d * f;
   }
-  // A 360-degree environment has a valid ray even outside the finite UI
-  // texture. Preserve the real optical mask and the existing camera path.
+  // Camera rays and the finite UI texture have independent bounds. The
+  // optical band above still applies; the real camera must pass its own
+  // source-UV and forward-ray tests. Retain the old camera-mode UI boundary
+  // so expanding camera coverage cannot expand the interactive UI region.
   bool inEye = s.x >= 0.0 && s.y >= 0.0 && s.x <= uEye.x && s.y <= uEye.y;
-  if (uLens == 1 && !inEye && uEnvironmentState == 0) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  bool uiRegion = uLens != 1 || inEye || uEnvironmentState != 0;
   vec3 e = vec3((s.x - uAxis.x) / uF, -(s.y - uAxis.y) / uF, 1.0);
   vec3 cam = environmentColor(e);
   float hand = 0.0;
@@ -3083,14 +3087,17 @@ void main() {
           : (proj(ec) - uCamRect.xy) / uCamRect.zw;
       if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
         cam = hmCam(uv);
-        vec2 hm = handMaskUp(uv, dot(cam, vec3(0.299, 0.587, 0.114)));
-        hand = hm.x;
-        handWorld = hm.y;
+        // No extra mask work outside the previous UI region.
+        if (uiRegion) {
+          vec2 hm = handMaskUp(uv, dot(cam, vec3(0.299, 0.587, 0.114)));
+          hand = hm.x;
+          handWorld = hm.y;
+        }
       }
     }
   }
   vec3 c = cam;
-  if (uHasUi == 1) {
+  if (uHasUi == 1 && uiRegion) {
     vec3 ew = uSUi * e;
     if (ew.z > 0.01) {
       vec2 pw = proj(ew);
@@ -3110,7 +3117,7 @@ void main() {
   }
   // The pointer only inside its own box (the derivative outside the branch).
   float aa = max(fwidth(s.x), 1e-3);
-  if (uOverlay == 1 && (uEnvironmentState == 0 || inEye) &&
+  if (uOverlay == 1 && uiRegion && (uEnvironmentState == 0 || inEye) &&
       s.x >= uOvBox.x && s.y >= uOvBox.y && s.x <= uOvBox.z && s.y <= uOvBox.w) c = overlay(c, s, aa);
   o = vec4(c, 1.0);
 }
