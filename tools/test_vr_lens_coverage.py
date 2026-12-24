@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Headless GLES regression for the actual native eye shaders on Mesa; not headset validation."""
 import ctypes as C
+import math
 import os
 import pathlib
 import re
@@ -85,7 +86,7 @@ g("glTexParameteri", None, U, U, I)(0x0DE1, 0x2801, 0x2600)
 g("glTexParameteri", None, U, U, I)(0x0DE1, 0x2800, 0x2600)
 g("glTexImage2D", None, U, I, I, I, I, I, U, U, P)(0x0DE1, 0, 0x1908, 1, 1, 0, 0x1908, 0x1401, (C.c_ubyte * 4)(60, 120, 180, 255))
 
-def case(prog, point, state):
+def case(prog, point, state, configure=None):
     g("glUseProgram", None, U)(prog)
     def loc(name): return g("glGetUniformLocation", I, U, C.c_char_p)(prog, name.encode())
     def ints(name, value): g("glUniform1i", None, I, I)(loc(name), value)
@@ -99,6 +100,8 @@ def case(prog, point, state):
     floats("uLensAxis", 60, 50); floats("uLensPx", 100); floats("uScale", 1)
     floats("uK1", .6); floats("uK2", .4); floats("uAxis", 60, 50); floats("uF", 100)
     g("glUniformMatrix3fv", None, I, I, U, P)(loc("uWorldFromHead"), 1, 0, (F * 9)(1,0,0,0,1,0,0,0,1))
+    if configure is not None:
+        configure(loc, ints, floats)
     g("glViewport", None, I, I, I, I)(0, 0, 1, 1)
     g("glDrawArrays", None, U, I, I)(4, 0, 3)
     px = (C.c_ubyte * 4)()
@@ -125,6 +128,94 @@ def ext(name, ret, *args):
     addr = get_proc(name.encode())
     assert addr, name
     return C.CFUNCTYPE(ret, *args)(addr)
+
+
+# Give the *production camera and UI samplers* distinct actual OES textures,
+# not uniform stand-ins. Four camera texels distinguish real valid sampling
+# and flip from an edge-clamped or fabricated result. A fully opaque UI
+# sentinel plus a valid reprojected world ray detects accidental expansion of
+# the interactive world/HUD layer beyond its existing finite texture area.
+def make_external(unit, width, height, rgba):
+    g("glActiveTexture", None, U)(0x84C0 + unit)
+    source, external = U(), U()
+    for item in (source, external):
+        g("glGenTextures", None, I, P)(1, C.byref(item))
+    bind_texture = g("glBindTexture", None, U, U)
+    bind_texture(0x0DE1, source.value)
+    for pname in (0x2801, 0x2800):
+        g("glTexParameteri", None, U, U, I)(0x0DE1, pname, 0x2600)
+    g("glTexImage2D", None, U, I, I, I, I, I, U, U, P)(
+        0x0DE1, 0, 0x8058, width, height, 0, 0x1908, 0x1401, (C.c_ubyte * len(rgba))(*rgba))
+    image = ext("eglCreateImageKHR", P, P, P, U, P, P)(
+        dpy, ctx, 0x30B1, P(source.value), (I * 1)(0x3038))
+    assert image
+    bind_texture(0x8D65, external.value)
+    for pname, value in ((0x2801, 0x2600), (0x2800, 0x2600), (0x2802, 0x812F), (0x2803, 0x812F)):
+        g("glTexParameteri", None, U, U, I)(0x8D65, pname, value)
+    ext("glEGLImageTargetTexture2DOES", None, U, P)(0x8D65, image)
+    assert g("glGetError", U)() == 0
+    return image, source, external
+
+camera_pixels = ((7, 51, 103, 255), (33, 155, 71, 255),
+                 (81, 24, 199, 255), (211, 97, 53, 255))
+ui_sentinel = (19, 206, 241, 255)
+cam_image = make_external(0, 2, 2, tuple(c for px in camera_pixels for c in px))
+ui_image = make_external(3, 2, 2, ui_sentinel * 4)
+black = (0, 0, 0, 255)
+identity = (1,0,0,0,1,0,0,0,1)
+yaw = math.radians(-35)
+# Real Y-axis rotation brings the overflow ray back into the finite world
+# texture; without the original UI admission fence it would draw sentinel.
+world_warp = (math.cos(yaw),0,-math.sin(yaw),0,1,0,math.sin(yaw),0,math.cos(yaw))
+
+def live_camera(*, calibrated=True, visible=True, flip=False, valid=True,
+                camera_rotation=identity, overlay=True, ui_visible=True):
+    def configure(loc, ints, floats):
+        ints("uCam", 0); ints("uUi", 3)
+        ints("uHasCam", int(visible)); ints("uHasUi", int(ui_visible))
+        ints("uHasCamCal", int(calibrated)); ints("uFlipCam", int(flip))
+        floats("uCamCal", *(.35,.35,.5,.5) if valid else (1,1,.5,.5))
+        floats("uCamEyeTan", 0)
+        floats("uCamRect", *(0,0,180,140) if valid else (0,0,120,100))
+        floats("uUiSize", 240, 200); floats("uEyeX0", 0); floats("uStrip", -10,-10,-10,-10)
+        floats("uMaskBox", -1,-1,-1,-1)
+        # A native pointer whose own box contains the overflow ray must
+        # remain excluded as before, even though camera rays are now admitted.
+        ints("uOverlay", int(overlay))
+        floats("uOvBox", 110,80,160,130)
+        floats("uCur[0]", 132,103,2,1)
+        floats("uUnit", 1)
+        for name, matrix in (("uSCam", camera_rotation), ("uSUi", world_warp)):
+            g("glUniformMatrix3fv", None, I, I, U, P)(loc(name), 1, 0, (F*9)(*matrix))
+    return configure
+
+# Point (115,90) lies inside the optical band, but lens warp puts s outside
+# the UI buffer. Both calibrated and legacy camera rays have valid source
+# coordinates here. The old eye shader blacked this actual camera pixel out.
+overflow = (115,90)
+for name, shader_src in variants.items():
+    prog = program(shader_src)
+    actual = case(prog, overflow, 0, live_camera())
+    assert actual == camera_pixels[3], (name, "calibrated real overflow ray", actual)
+    assert case(prog, overflow, 0, live_camera(flip=True)) == camera_pixels[1], name
+    assert case(prog, overflow, 0, live_camera(calibrated=False)) == camera_pixels[3], name
+    assert case(prog, overflow, 0, live_camera(valid=False)) == black, name
+    assert case(prog, overflow, 0, live_camera(calibrated=False, valid=False)) == black, name
+    assert case(prog, overflow, 0, live_camera(visible=False)) == black, name
+    assert case(prog, overflow, 0, live_camera(camera_rotation=(-1,0,0,0,1,0,0,0,-1))) == black, name
+    assert case(prog, (125,90), 0, live_camera()) == black, name
+    assert case(prog, (60,50), 0, live_camera(overlay=False)) == ui_sentinel, name
+    # Even if a camera color source exists, VR must not sample it. Test
+    # with no UI as well, so opaque UI cannot hide leaked camera pixels.
+    assert case(prog, overflow, 1, live_camera(overlay=False)) == ui_sentinel, name
+    assert case(prog, overflow, 1, live_camera(overlay=False, ui_visible=False)) == (14,19,23,255), name
+    assert case(prog, overflow, 2, live_camera(overlay=False, ui_visible=False)) == (60,120,180,255), name
+    print(name, "passed: valid camera-only overflow, strict UV/optical limits, unchanged UI/overlay/privacy")
+
+for image, source, external in (cam_image, ui_image):
+    assert ext("eglDestroyImageKHR", U, P, P)(dpy, image)
+    for item in (source, external):
+        g("glDeleteTextures", None, I, P)(1, C.byref(item))
 
 g("glActiveTexture", None, U)(0x84C0)
 out = U()
