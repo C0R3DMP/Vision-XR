@@ -194,16 +194,6 @@ class NativeSpatialInputChannel {
     return TaggedNaturalWire.admitted(raw,receipt,refresh ? 'refreshed' : 'thawed');
   }
 
-  static Future<bool> armTrial(int session) async {
-    if (session <= 0) return false;
-    final data = await _m.invokeMethod<Map<Object?, Object?>>('armTrial', {'bridgeSession':session});
-    return data != null && data['bridgeSession'] is int &&
-        data['bridgeSession'] == session && data['phase'] == 'trialArmed';
-  }
-
-  static Future<bool> endTrial(int session) async =>
-      session > 0 && await _m.invokeMethod<bool>('endTrial', {'bridgeSession':session}) == true;
-
   static Future<int?> session() async {
     final data = await _m.invokeMethod<Map<Object?, Object?>>('session');
     final value = data?['bridgeSession'];

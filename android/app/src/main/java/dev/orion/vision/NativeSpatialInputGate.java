@@ -97,7 +97,6 @@ public final class NativeSpatialInputGate {
     private long highestEpoch, deadlineNs, lastNowNs;
     private BooleanSupplier renderValidity;
     private int dispatches;
-    private boolean trialArmed, trialEnding;
     private final LongSupplier nativeClock;
 
     public NativeSpatialInputGate() { this(null); }
@@ -120,30 +119,8 @@ public final class NativeSpatialInputGate {
 
     synchronized boolean legacy() { return state == State.LEGACY; }
 
-    synchronized boolean armTrial(long session) {
-        if (session != bridgeSession || state != State.LEGACY || trialArmed || trialEnding) return false;
-        trialArmed = true;
-        return true;
-    }
-
-    synchronized boolean trialArmed() { return trialArmed; }
-    synchronized boolean trialEnding() { return trialEnding; }
-
-    /** Terminal drain key. No channel request may supersede or thaw it. */
-    synchronized Freeze endTrial(long session) {
-        if (session != bridgeSession || !trialArmed || trialEnding || state == State.DISPOSED) return null;
-        trialEnding = true;
-        highestEpoch = Math.min(MAX_EPOCH, highestEpoch + 1);
-        permit = null; retiredPermit = null; latest = null; deadlineNs = 0;
-        webDrained = externalDrained = false; renderValidity = null;
-        freeze = new Freeze(session, highestEpoch);
-        state = State.FROZEN;
-        return freeze;
-    }
-
-
     synchronized Freeze freeze(long session, long epoch) {
-        if (trialEnding || state == State.DISPOSED || session != bridgeSession || epoch <= 0 ||
+        if (state == State.DISPOSED || session != bridgeSession || epoch <= 0 ||
                 epoch > MAX_EPOCH || epoch < highestEpoch) return null;
         if (epoch == highestEpoch) return state == State.FROZEN ? freeze : null;
         highestEpoch = epoch;
@@ -169,7 +146,7 @@ public final class NativeSpatialInputGate {
         return true;
     }
     synchronized boolean drained(Freeze key) {
-        return !trialEnding && isFrozen(key) && webDrained && externalDrained && dispatchIdle() && ownerValid();
+        return isFrozen(key) && webDrained && externalDrained && dispatchIdle() && ownerValid();
     }
 
     synchronized Freeze drainedExact(long session, long epoch) {
@@ -341,7 +318,7 @@ public final class NativeSpatialInputGate {
     }
 
     synchronized void retireTagged() {
-        if (trialEnding || state == State.LEGACY || state == State.DISPOSED) return;
+        if (state == State.LEGACY || state == State.DISPOSED) return;
         retiredPermit = permit != null ? permit : retiredPermit;
         state = State.RETIRED;
         renderValidity = null;
