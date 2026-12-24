@@ -17,10 +17,10 @@ object HandFeed {
     /** [captureNs] the camera frame's capture (ArCamera.captureTime, the passthrough image's stamp too), [arrivalNs] when it was posted. */
     class Frame(val captureNs: Long, val hands: List<FloatArray>, val seq: Long, val arrivalNs: Long,
         val lens: ViewportHandMap? = null, val owner: CameraFrameOwner? = null) {
-        fun inViewport(epoch: Long): Frame? {
+        fun inViewport(epoch: Long, revision: Long): Frame? {
             if (owner != null && !owner.isActive()) return null
             if (epoch == 0L) return this
-            val map = lens?.takeIf { it.epoch == epoch } ?: return null
+            val map = lens?.takeIf { it.epoch == epoch && it.revision == revision } ?: return null
             return Frame(captureNs, map.convert(hands), seq, arrivalNs, map, owner)
         }
     }
@@ -37,7 +37,7 @@ object HandFeed {
         val lens = ViewportHandMap.fromLens(frameLens, captureNs)
         val sample = Frame(captureNs, hands, seq, arrivalNs, lens, owner)
         storedLatest = sample
-        if (lens != null) calibrated?.publish(lens.epoch, captureNs, sample)
+        if (lens != null) calibrated?.publish(lens.epoch, lens.revision, captureNs, sample)
     }
 
     /**
@@ -340,18 +340,20 @@ class HandOcclusion {
      * uniforms. [nowNs] is elapsedRealtimeNanos.
      */
     private var lastViewportEpoch = 0L
+    private var lastViewportRevision = 0L
     fun prepare(camNs: Long, map: Map, displayRotation: Int, rollSign: Double, nowNs: Long,
-        viewportEpoch: Long = 0L, frameSnapshot: HandFeed.Frame? = null, worldHints: FloatArray = FloatArray(0)) {
+        viewportEpoch: Long = 0L, viewportRevision: Long = 0L, frameSnapshot: HandFeed.Frame? = null, worldHints: FloatArray = FloatArray(0)) {
         val t = tun
         val dt = if (lastFrameNs == 0L) 0f else ((nowNs - lastFrameNs) / 1e6f).coerceIn(0f, 100f)
         lastFrameNs = nowNs
-        if (viewportEpoch != lastViewportEpoch) {
+        if (viewportEpoch != lastViewportEpoch || viewportRevision != lastViewportRevision) {
             lastViewportEpoch = viewportEpoch
+            lastViewportRevision = viewportRevision
             tracks.clear()
             lastSeq = -1L
             version++
         }
-        val f = if (viewportEpoch > 0L) frameSnapshot else HandFeed.latest
+        val f = (if (viewportEpoch > 0L) frameSnapshot else HandFeed.latest)?.takeIf { it.owner == null || it.owner.isActive() }
         if (!t.enabled) {
             tracks.clear()
             active = 0
@@ -369,7 +371,7 @@ class HandOcclusion {
         }
         if (f != null && f.seq != lastSeq) {
             lastSeq = f.seq
-            f.inViewport(viewportEpoch)?.let { ingest(it, map, displayRotation, rollSign) }
+            f.inViewport(viewportEpoch, viewportRevision)?.let { ingest(it, map, displayRotation, rollSign) }
             version++
         }
         // A feed gone quiet loses its hands too.

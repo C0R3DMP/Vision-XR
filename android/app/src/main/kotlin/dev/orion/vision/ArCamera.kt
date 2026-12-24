@@ -75,7 +75,7 @@ class ArCamera(
     private var hinted = false
     private val renderer = PassthroughRenderer()
     private val arProjection = FloatArray(16)
-    private var cameraProjection: NativeCameraProjection? = null
+    private var projectionBasis: NativeCameraProjection.Basis? = null
     private var projectionEpoch = 0L
     private var sentCalibrationEpoch = 0L
     private var intrinsicsEpoch = 0L
@@ -312,7 +312,7 @@ class ArCamera(
 
     private fun attachSurface() {
         projectionEpoch = projectionFrames.reset()
-        cameraProjection = null
+        projectionBasis = null
         projectionSurfaceIsNative = false
         val target = nativeTarget
         if (target != null) {
@@ -408,13 +408,16 @@ class ArCamera(
             fun ownsLoop() = running && !paused &&
                 owner == startTicket.get() && foreground.permits(ticket)
             try {
+                val expectedEpoch = projectionEpoch
                 val t0 = System.nanoTime()
                 val frame = s.update()
                 val t1 = System.nanoTime()
+                // A vendor update may return after the old owner paused.
+                if (!ownsLoop() || expectedEpoch != projectionFrames.generation()) return
                 updateMs = updateMs * 0.9 + (t1 - t0) / 1e6 * 0.1
                 if (frame.timestamp != 0L && frame.timestamp != lastTs) {
                     lastTs = frame.timestamp
-                    onFrame(frame)
+                    onFrame(frame, expectedEpoch, ::ownsLoop)
                     updateRetry.processedFrame()
                     // The camera's hint session (PerfHints): this frame's work
                     // on the GL thread, once the prep thread exists too.
@@ -458,7 +461,8 @@ class ArCamera(
         }
     }
 
-    private fun onFrame(frame: Frame) {
+    private fun onFrame(frame: Frame, expectedEpoch: Long, ownsLoop: () -> Boolean) {
+        if (!ownsLoop() || expectedEpoch != projectionFrames.generation()) return
         val arrivedNs = SystemClock.elapsedRealtimeNanos()
         lastFrameAt = SystemClock.elapsedRealtime()
         firstFrameSeen = true
@@ -477,17 +481,25 @@ class ArCamera(
         // carry the rotation to the display), drawn into Flutter's surface.
         val viewportChanged = frame.hasDisplayGeometryChanged() || seq == 0L
         if (viewportChanged) {
-            projectionEpoch = projectionFrames.reset()
-            cameraProjection = null
+            val nextEpoch = projectionFrames.resetIfCurrent(expectedEpoch)
+            if (nextEpoch == 0L) return
+            projectionEpoch = nextEpoch
+            projectionBasis = null
         }
-        if (viewportChanged || cameraProjection == null) {
-            cameraProjection = try {
+        if (projectionBasis == null) {
+            projectionBasis = try {
                 frame.camera.getProjectionMatrix(arProjection, 0, 0.1f, 100f)
-                NativeCameraProjection.fromGl(arProjection)
+                NativeCameraProjection.fromGl(arProjection)?.let { projection ->
+                    projectionFrames.bind(projectionEpoch, projection, displayRotation,
+                        outW, outH, active?.cameraId)
+                }
             } catch (_: RuntimeException) {
                 null
             }
         }
+        val basis = projectionBasis
+        val frameEpoch = projectionEpoch
+        if (!ownsLoop() || frameEpoch != projectionFrames.generation()) return
         if (viewportChanged) {
             val out = FloatArray(8)
             frame.transformCoordinates2d(Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, renderer.ndcCorners(), Coordinates2d.TEXTURE_NORMALIZED, out)
@@ -501,43 +513,50 @@ class ArCamera(
         // don't submit full-rate invisible camera color. Never skip pose or
         // CPU hand inputs; the first frame after a new projection is forced.
         val drawColor = colorCadence.shouldDraw(colorVisible, arrivedNs, projectionEpoch)
-        if (drawColor && projectionSurfaceIsNative) {
-            projectionFrames.publish(projectionEpoch, captureNs, cameraProjection)
+        val stamp = if (drawColor && projectionSurfaceIsNative && basis != null) {
+            projectionFrames.publish(basis, captureNs)
+        } else null
+        if (!ownsLoop() || frameEpoch != projectionFrames.generation()) {
+            projectionFrames.discard(stamp)
+            return
         }
-        if (drawColor && renderer.draw(captureNs)) {
-            val projection = cameraProjection
-            val stampEpoch = projectionEpoch
-            if (projection != null && captureNs > 0L && sentCalibrationEpoch != stampEpoch) {
-                sentCalibrationEpoch = stampEpoch
+        // A repeated capture timestamp cannot identify a different native
+        // color buffer. Retain the prior valid frame and continue pose/hands.
+        val submitColor = drawColor && (!projectionSurfaceIsNative || basis == null || stamp != null)
+        if (submitColor && renderer.draw(captureNs)) {
+            val projection = basis?.projection
+            if (basis != null && projection != null && captureNs > 0L &&
+                sentCalibrationEpoch != basis.epoch && projectionFrames.isCurrentBasis(basis)) {
+                sentCalibrationEpoch = basis.epoch
                 val packet = mapOf(
                     "event" to "cameraCalibration",
                     "source" to "arcore-rear-upright",
-                    "epoch" to stampEpoch.toString(),
-                    "revision" to "1",
+                    "epoch" to basis.epoch.toString(),
+                    "revision" to basis.revision.toString(),
                     "captureNs" to captureNs.toString(),
-                    "rotation" to displayRotation.toString(),
-                    "width" to outW.toString(),
-                    "height" to outH.toString(),
-                    "cameraId" to active?.cameraId,
+                    "rotation" to basis.rotation.toString(),
+                    "width" to basis.width.toString(),
+                    "height" to basis.height.toString(),
+                    "cameraId" to basis.cameraId,
                     "xSlope" to projection.xSlope.toDouble(),
                     "ySlope" to projection.ySlope.toDouble(),
                     "xCenter" to projection.xCenter.toDouble(),
                     "yCenter" to projection.yCenter.toDouble(),
                 )
                 main.post {
-                    if (stampEpoch == projectionFrames.generation()) status(packet)
+                    if (projectionFrames.isCurrentBasis(basis) && ownsLoop()) status(packet)
                 }
             }
             drawFailedSince = 0L
-        } else if (drawColor && !paused) {
-            projectionFrames.discard(projectionEpoch, captureNs)
+        } else if (submitColor && !paused) {
+            projectionFrames.discard(stamp)
             // Frames come but none reaches the screen (no surface, a refused
             // EGL surface): after 3 s CameraX takes over rather than a black room.
             val nowMs = SystemClock.elapsedRealtime()
             if (drawFailedSince == 0L) drawFailedSince = nowMs
             if (nowMs - drawFailedSince > 3000) {
                 drawFailedSince = 0L
-                main.post { onFailure("passthrough surface: nothing drawn for 3 s") }
+                main.post { if (ownsLoop() && frameEpoch == projectionFrames.generation()) onFailure("passthrough surface: nothing drawn for 3 s") }
             }
         }
         renderMs = renderMs * 0.9 + (System.nanoTime() - r0) / 1e6 * 0.1
@@ -562,17 +581,16 @@ class ArCamera(
             camera.displayOrientedPose.toMatrix(m, 0)
             payload["pose"] = DoubleArray(16) { m[it].toDouble() }
         }
-        if (seq == 1L || seq % 30 == 0L || intrinsicsEpoch != projectionEpoch) updateIntrinsics(frame)
-        main.post { poseSink?.success(payload) }
+        if (seq == 1L || seq % 30 == 0L || intrinsicsEpoch != projectionEpoch) updateIntrinsics(frame, frameEpoch, ownsLoop)
+        main.post { if (ownsLoop() && frameEpoch == projectionFrames.generation()) poseSink?.success(payload) }
 
         // The hands: the CPU image of the same frame.
         // One hand frame in conversion at a time (wantsFrame stays true until
         // the model takes the frame, so frames could queue up otherwise).
-        if (converting) return
+        if (converting || !ownsLoop() || frameEpoch != projectionFrames.generation()) return
         val wanted = hands?.wantsFrame() == true
         if (!wanted) return
         val frameOwner = runningHandOwner() ?: return
-        val frameLens = intrinsics
         val c0 = System.nanoTime()
         // One conversion at a time (converting), so one set of plane buffers
         // is reused: the copy is a few memcpys, no allocation.
@@ -586,21 +604,30 @@ class ArCamera(
         cpuMs = cpuMs * 0.9 + (System.nanoTime() - c0) / 1e6 * 0.1
         val tsMs = frame.timestamp / 1_000_000L
         val submittedOrientation = CaptureOrientation.of(uprightRotation)
+        // Sample CPU and texture intrinsics from this same frame. The
+        // periodic diagnostics cache is only a legacy fallback, never a
+        // claim of exact calibrated hand provenance.
+        val exactLens = try {
+            frameIntrinsics(frame, submittedOrientation, basis)
+        } catch (_: Exception) {
+            null
+        }
+        val frameLens = exactLens?.second ?: intrinsics
         // Keep exact producer basis and CPU lens on the inference submission.
         // The active hand mapper keeps using the historical view until Dart
         // and native rendering complete the same-basis acknowledgement.
-        val handBasis = if (wanted) try {
-            cameraProjection?.let { c ->
-                val cpu = frame.camera.imageIntrinsics
-                val inputK = upright(cpu.focalLength, cpu.principalPoint, cpu.imageDimensions, submittedOrientation)
+        val handBasis = if (exactLens != null) {
+            basis?.takeIf { projectionFrames.isCurrentBasis(it) }?.let { b ->
+                val c = b.projection
+                val inputK = exactLens.first
                 mapOf(
                     "source" to "arcore-rear-upright",
-                    "epoch" to projectionEpoch.toString(),
-                    "revision" to "1",
+                    "epoch" to b.epoch.toString(),
+                    "revision" to b.revision.toString(),
                     "captureNs" to captureNs.toString(),
-                    "width" to outW.toString(),
-                    "height" to outH.toString(),
-                    "rotation" to displayRotation.toString(),
+                    "width" to b.width.toString(),
+                    "height" to b.height.toString(),
+                    "rotation" to b.rotation.toString(),
                     "xSlope" to c.xSlope.toDouble(),
                     "ySlope" to c.ySlope.toDouble(),
                     "xCenter" to c.xCenter.toDouble(),
@@ -608,8 +635,6 @@ class ArCamera(
                     "imageK" to inputK,
                 )
             }
-        } catch (_: RuntimeException) {
-            null
         } else null
         converting = true
         analysis.execute {
@@ -631,18 +656,34 @@ class ArCamera(
      * texture's under "view": both are ARCore's unrotated (sensor) figures
      * turned upright the same way the pictures are.
      */
-    private fun updateIntrinsics(frame: Frame) {
+    private fun frameIntrinsics(frame: Frame, orientation: CaptureOrientation,
+        basis: NativeCameraProjection.Basis?): Pair<Map<String, Any?>, Map<String, Any?>> {
+        val cpu = frame.camera.imageIntrinsics
+        val texture = frame.camera.textureIntrinsics
+        val image = upright(cpu.focalLength, cpu.principalPoint, cpu.imageDimensions, orientation)
+        val view = upright(texture.focalLength, texture.principalPoint, texture.imageDimensions, orientation)
+        val lens = image + mapOf("view" to view, "source" to "arcore", "cameraId" to active?.cameraId,
+            "rotation" to orientation.degrees, "projectionInputEpoch" to (basis?.epoch ?: projectionEpoch).toString(),
+            "projectionInputRevision" to basis?.revision?.toString())
+        return Pair(image, lens)
+    }
+
+    private fun updateIntrinsics(frame: Frame, frameEpoch: Long, ownsLoop: () -> Boolean) {
         try {
-            val image = upright(frame.camera.imageIntrinsics.focalLength, frame.camera.imageIntrinsics.principalPoint, frame.camera.imageIntrinsics.imageDimensions)
-            val view = upright(frame.camera.textureIntrinsics.focalLength, frame.camera.textureIntrinsics.principalPoint, frame.camera.textureIntrinsics.imageDimensions)
+            val (image, map) = frameIntrinsics(frame, CaptureOrientation.of(uprightRotation), projectionBasis)
+            val view = map["view"] as? Map<*, *> ?: return
             val changed = intrinsics == null || intrinsics!!["fx"] != image["fx"] || (intrinsics!!["view"] as Map<*, *>?)?.get("fx") != view["fx"]
-            val map = image + mapOf("view" to view, "source" to "arcore", "cameraId" to active?.cameraId,
-                "rotation" to uprightRotation, "projectionInputEpoch" to projectionEpoch.toString())
-            intrinsicsEpoch = projectionEpoch
+            if (!ownsLoop() || frameEpoch != projectionFrames.generation()) return
+            intrinsicsEpoch = frameEpoch
             intrinsics = map
             hands?.intrinsics = map
             if (changed) {
-                main.post { status(mapOf("event" to "intrinsics", "role" to "passthrough") + view + mapOf("source" to "arcore")) }
+                main.post {
+                    if (ownsLoop() && frameEpoch == projectionFrames.generation()) {
+                        status(mapOf("event" to "intrinsics", "role" to "passthrough") +
+                            view.entries.associate { it.key.toString() to it.value } + mapOf("source" to "arcore"))
+                    }
+                }
             }
         } catch (_: Throwable) {}
     }
@@ -782,7 +823,7 @@ class ArCamera(
             val s = session ?: return@post
             try {
                 projectionEpoch = projectionFrames.reset()
-                cameraProjection = null
+                projectionBasis = null
                 resumeForeground(s, ticket)
                 if (!paused) {
                     updateRetry.processedFrame()
