@@ -1,0 +1,13 @@
+{
+  "name": "VR Shinecon G05",
+  "screenToLensM": 0.039,
+  "interLensM": 0.062,
+  "fovHalfDeg": 40.0,
+  "k1": 0.2,
+  "k2": 0.1,
+  "hudPlaneM": 1.2,
+  "visibleWidthM": 0.1219,
+  "lensCorrection": true,
+  "uiDegPerPt": 0.04,
+  "hudDegPerPt": 0.07
+}

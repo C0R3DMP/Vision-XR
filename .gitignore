@@ -28,3 +28,97 @@ key.properties
 *.zip
 *.tar.gz
 .DS_Store
+
+# Upstream ignore rules
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+/coverage/
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+build_*.log
+
+secrets/
+build/
+android/.kotlin/
+*.jsonl
+!test/hands/fixtures/*.jsonl
+node_modules/
+Thumbs.db
+test/**/failures/
+
+# R17 build/test assets pending separate rights review
+/android/app/src/main/assets/hand_landmarker.task
+/android/app/src/main/assets/hand_landmarker_lite.task
+/android/app/src/main/assets/handmodels/det_r1.onnx
+/android/app/src/main/assets/handmodels/lm_mp2.onnx
+/android/app/src/main/assets/handmodels/mask_v1_int8.onnx
+/android/app/src/main/assets/handmodels/mask_v2w8.onnx
+/android/app/src/main/assets/handmodels/pinch_v2.onnx
+/android/app/src/main/assets/selfie_multiclass_256x256.tflite
+/android/app/src/qnn/assets/handmodels/lm_r2_int8.onnx
+/android/app/src/qnn/assets/handmodels/pinch_v4.onnx
+/android/app/src/test/fixtures/handmodels/det_cls.bin
+/android/app/src/test/fixtures/handmodels/det_fixture.json
+/android/app/src/test/fixtures/handmodels/det_letterbox.png
+/android/app/src/test/fixtures/handmodels/det_reg.bin
+/android/app/src/test/fixtures/handmodels/hand_640x480.png
+/android/app/src/test/fixtures/handmodels/lm_fixture.json
+/android/app/src/test/fixtures/handmodels/lm_mp2_crop.png
+/android/app/src/test/fixtures/handmodels/lm_r2_crop.png
+/android/app/src/test/fixtures/handmodels/lm_r2_simcc_x.bin
+/android/app/src/test/fixtures/handmodels/lm_r2_simcc_y.bin
+/android/app/src/test/fixtures/handmodels/mask_fixture.json
+/android/app/src/test/fixtures/handmodels/mask_input.bin
+/android/app/src/test/fixtures/handmodels/mask_logits_v1.bin
+/android/app/src/test/fixtures/handmodels/mask_logits_v2.bin
+/android/app/src/test/fixtures/handmodels/pinch_fixture.json
+/android/app/src/test/fixtures/handmodels/summary.json
+/assets/wake/orion_wake_mo.onnx
+/test/wake/fixtures/clip_1_ar.features.npy
+/test/wake/fixtures/clip_1_ar.flac
+/test/wake/fixtures/clip_2_ar.features.npy
+/test/wake/fixtures/clip_2_ar.flac
+/test/wake/fixtures/synthetic_440_1300.features.npy
+/tools/hand_mask/golden/composite.png
+/tools/hand_mask/golden/egohands_close.jpg
+/tools/hand_mask/golden/egohands_close.json

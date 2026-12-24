@@ -1,0 +1,39 @@
+name: orion_vision
+description: Orion Vision, a phone in headset mixed reality demo with floating glass windows.
+publish_to: 'none'
+version: 0.1.1+2
+
+environment:
+  sdk: ^3.12.1
+  flutter: 3.44.1
+
+dependencies:
+  flutter:
+    sdk: flutter
+  orion_glass:
+    path: packages/orion_glass
+  path_provider: 2.1.5
+  sqflite: 2.4.2
+  vector_math: 2.2.0
+
+dev_dependencies:
+  flutter_lints: 6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  shaders:
+    - shaders/lens.frag
+  assets:
+    - assets/brand/
+  fonts:
+    - family: Playfair Display
+      fonts:
+        - asset: assets/fonts/PlayfairDisplay.ttf
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter.ttf
+    - family: DM Mono
+      fonts:
+        - asset: assets/fonts/DMMono-Regular.ttf

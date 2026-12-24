@@ -1,0 +1,23 @@
+name: orion_assistant
+description: The Orion Assistant, a language model tool loop that sees the focused window and acts on it, with voice in and out.
+version: 0.1.0
+publish_to: 'none'
+
+environment:
+  sdk: ^3.12.1
+  flutter: 3.44.1
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_tts: 4.2.3
+  http: 1.6.0
+  orion_glass:
+    path: ../orion_glass
+  path: 1.9.1
+  sqflite: 2.4.2
+
+dev_dependencies:
+  flutter_lints: 6.0.0
+  flutter_test:
+    sdk: flutter
