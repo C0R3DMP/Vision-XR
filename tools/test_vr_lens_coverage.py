@@ -127,28 +127,11 @@ def ext(name, ret, *args):
     return C.CFUNCTYPE(ret, *args)(addr)
 
 g("glActiveTexture", None, U)(0x84C0)
-source = U()
 out = U()
-external = U()
 fbo = U()
-for item in (source, out, external):
-    g("glGenTextures", None, I, P)(1, C.byref(item))
-# Exact six words across the same fixture used by Dart and Java tests.
-fixture = pathlib.Path(__file__).resolve().parents[1] / "test/fixtures/geometry_strip_v2.tsv"
-words = [int(w, 16) for w in fixture.read_text().splitlines()[2].split()[3:]]
-rgba = [c for word in words for c in (word >> 16, (word >> 8) & 255, word & 255, 255)]
-gen = g("glBindTexture", None, U, U)
-gen(0x0DE1, source.value)
-for pname in (0x2801, 0x2800):
-    g("glTexParameteri", None, U, U, I)(0x0DE1, pname, 0x2600)
-g("glTexImage2D", None, U, I, I, I, I, I, U, U, P)(0x0DE1, 0, 0x8058, 6, 1, 0, 0x1908, 0x1401, (C.c_ubyte * 24)(*rgba))
-image = ext("eglCreateImageKHR", P, P, P, U, P, P)(dpy, ctx, 0x30B1, P(source.value), (I * 1)(0x3038))
-assert image
-gen(0x8D65, external.value)
-for pname in (0x2801, 0x2800):
-    g("glTexParameteri", None, U, U, I)(0x8D65, pname, 0x2600)
-ext("glEGLImageTargetTexture2DOES", None, U, P)(0x8D65, image)
-gen(0x0DE1, out.value)
+g("glGenTextures", None, I, P)(1, C.byref(out))
+bind = g("glBindTexture", None, U, U)
+bind(0x0DE1, out.value)
 g("glTexImage2D", None, U, I, I, I, I, I, U, U, P)(0x0DE1, 0, 0x8058, 6, 1, 0, 0x1908, 0x1401, None)
 g("glGenFramebuffers", None, I, P)(1, C.byref(fbo))
 g("glBindFramebuffer", None, U, U)(0x8D40, fbo.value)
@@ -157,12 +140,63 @@ assert g("glCheckFramebufferStatus", U, U)(0x8D40) == 0x8CD5
 strip = program(literal("STRIP_FRAGMENT"))
 g("glUseProgram", None, U)(strip)
 g("glUniform1i", None, I, I)(g("glGetUniformLocation", I, U, C.c_char_p)(strip, b"uUi"), 0)
-coords = [c for i in range(6) for c in ((i + .5) / 6, .5)]
-g("glUniform2fv", None, I, I, P)(g("glGetUniformLocation", I, U, C.c_char_p)(strip, b"uCell"), 6, (F * 12)(*coords))
-g("glViewport", None, I, I, I, I)(0, 0, 6, 1)
-g("glDrawArrays", None, U, I, I)(4, 0, 3)
-pixels = (C.c_ubyte * 24)()
-g("glReadPixels", None, I, I, I, I, U, U, P)(0, 0, 6, 1, 0x1908, 0x1401, pixels)
-assert g("glGetError", U)() == 0
-assert list(pixels) == rgba, (list(pixels), rgba)
-print("six-cell external texture strip: exact RGBA readback")
+
+def rgba_of(word):
+    return (word >> 16, (word >> 8) & 255, word & 255, 255)
+
+def read_cells(words, dpr, flip):
+    # Model 4x4 logical cells at the left of the lower row plus a record
+    # strip below it. Other pixels intentionally differ. Native samples
+    # each cell centre via its real dpr/texture-size/flip formula.
+    source, external = U(), U()
+    for item in (source, external):
+        g("glGenTextures", None, I, P)(1, C.byref(item))
+    width, height = round(40*dpr), round(24*dpr)
+    pixel = bytearray()
+    for y in range(height):
+        logical_y = (height-y-.5 if flip else y+.5)/dpr
+        for x in range(width):
+            logical_x = (x+.5)/dpr
+            cell = int(logical_x/4)
+            if 16 <= logical_y < 20 and cell < len(words):
+                pixel.extend(rgba_of(words[cell]))
+            else:
+                pixel.extend((12, 31, 91, 127))
+    bind(0x0DE1, source.value)
+    for pname in (0x2801, 0x2800):
+        g("glTexParameteri", None, U, U, I)(0x0DE1, pname, 0x2601)
+    g("glTexImage2D", None, U, I, I, I, I, I, U, U, P)(0x0DE1, 0, 0x8058, width, height, 0, 0x1908, 0x1401, (C.c_ubyte*len(pixel)).from_buffer(pixel))
+    image = ext("eglCreateImageKHR", P, P, P, U, P, P)(dpy, ctx, 0x30B1, P(source.value), (I * 1)(0x3038))
+    assert image
+    bind(0x8D65, external.value)
+    for pname in (0x2801, 0x2800):
+        g("glTexParameteri", None, U, U, I)(0x8D65, pname, 0x2601)
+    ext("glEGLImageTargetTexture2DOES", None, U, P)(0x8D65, image)
+    v = 18*dpr/height
+    coords = [c for i in range(6) for c in ((4*i+2)*dpr/width, 1-v if flip else v)]
+    g("glUniform2fv", None, I, I, P)(g("glGetUniformLocation", I, U, C.c_char_p)(strip, b"uCell"), 6, (F * 12)(*coords))
+    g("glViewport", None, I, I, I, I)(0, 0, 6, 1)
+    g("glDrawArrays", None, U, I, I)(4, 0, 3)
+    pixels = (C.c_ubyte * 24)()
+    g("glReadPixels", None, I, I, I, I, U, U, P)(0, 0, 6, 1, 0x1908, 0x1401, pixels)
+    assert g("glGetError", U)() == 0
+    result = bytes(pixels)
+    assert ext("eglDestroyImageKHR", U, P, P)(dpy, image)
+    for item in (source, external):
+        g("glDeleteTextures", None, I, P)(1,C.byref(item))
+    return result
+
+fixture = pathlib.Path(__file__).resolve().parents[1] / "test/fixtures/geometry_strip_v2.tsv"
+vectors = [[int(w, 16) for w in line.split()[3:]] for line in fixture.read_text().splitlines() if line and not line.startswith("#")]
+legacy = [0x5AC33C, 0x789ABC, 0x123456, 0x80004D]
+count = 0
+for dpr in (.75, 1, 1.25, 1.5, 2, 3):
+    for flip in (False, True):
+        for words in vectors + [legacy]:
+            expected = bytes(c for word in words for c in rgba_of(word))
+            actual = read_cells(words, dpr, flip)
+            assert actual[:len(expected)] == expected, (dpr, flip, words, actual.hex(), expected.hex())
+            if len(words) == 4:
+                assert actual[16:] == bytes((12,31,91,127)*2)
+            count += 1
+print(f"six-cell external texture strip: {count} scaled/linear/flipped exact readbacks, including V1 neighbors")

@@ -147,6 +147,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     private var choreographer: Choreographer? = null
     @Volatile private var running = false
     private var loopTicket = 0L
+    private val renderSessions = RenderSurfaceSessions()
 
     /** Granted EGL context priority: high, medium, low or "default". */
     @Volatile var priority = "default"
@@ -1013,6 +1014,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         thread = t
         val h = Handler(t.looper)
         gl = h
+        renderSessions.beginOwner(h)
         // EGL, programs, Flutter's offscreen window: synchronous, so a
         // failure leaves Flutter untouched.
         val latch = CountDownLatch(1)
@@ -1031,6 +1033,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         if (error != null || uiSurface == null) {
             val why = error ?: "no Flutter surface"
             retiring = true
+            renderSessions.endOwner(h)
             // Even a failed/timed-out initialization owns the shared fields
             // until its GL cleanup finishes.
             h.post {
@@ -1053,19 +1056,38 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 val s = holder.surface
-                h.post { if (foreground.permits(surfaceTicket) && gl === h) attachWindow(s) }
+                val request = renderSessions.reserve(h) ?: return
+                h.post {
+                    if (foreground.permits(surfaceTicket) && gl === h && renderSessions.isRequest(request)) {
+                        attachWindow(s, h, surfaceTicket, request)
+                    }
+                }
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                 val s = holder.surface
-                h.post { if (foreground.permits(surfaceTicket) && gl === h) attachWindow(s) }
+                val request = renderSessions.reserve(h) ?: return
+                h.post {
+                    if (foreground.permits(surfaceTicket) && gl === h && renderSessions.isRequest(request)) {
+                        attachWindow(s, h, surfaceTicket, request)
+                    }
+                }
             }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                val request = renderSessions.reserve(h)
+                // leave() may already have retired this owner. Still fence
+                // its GL queue before SurfaceHolder destroys the surface.
                 val l = CountDownLatch(1)
                 if (!h.post {
-                    if (gl === h) detachWindow()
-                    l.countDown()
+                    try {
+                        if (gl === h && (if (request != null) renderSessions.isRequest(request)
+                                else !renderSessions.owns(h))) {
+                            detachWindow()
+                        }
+                    } finally {
+                        l.countDown()
+                    }
                 }) l.countDown()
                 l.await(500, TimeUnit.MILLISECONDS)
             }
@@ -1117,6 +1139,8 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         if (debugCam != null) debugCamera(null)
         if (state == State.OFF) return
         lastReason = reason
+        // Invalidate queued presentations before switching the Flutter surface.
+        renderSessions.endOwner(gl)
         cameraHook?.invoke(null)
         // A recording drawn here goes back to Flutter's path: the encoder's
         // Surface is let go on the GL thread first (one producer at a time).
@@ -1267,16 +1291,20 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         stripProgram = link(VERTEX, STRIP_FRAGMENT)
     }
 
-    private fun attachWindow(s: Surface) {
-        if (!foreground.visible()) return
+    private fun attachWindow(s: Surface, owner: Handler, lifecycle: Long, request: RenderSurfaceSessions.Request) {
+        if (!foreground.permits(lifecycle) || !renderSessions.isRequest(request) || gl !== owner) return
         if (display == EGL14.EGL_NO_DISPLAY) return
+        val source = ui ?: return
         detachWindow()
         window = EGL14.eglCreateWindowSurface(display, config, s, intArrayOf(EGL14.EGL_NONE), 0)
         if (window == EGL14.EGL_NO_SURFACE) {
-            autoOff("eglCreateWindowSurface failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+            autoOff("eglCreateWindowSurface failed: 0x${Integer.toHexString(EGL14.eglGetError())}", request)
             return
         }
-        EGL14.eglMakeCurrent(display, window, window, context)
+        if (!EGL14.eglMakeCurrent(display, window, window, context)) {
+            autoOff("eglMakeCurrent on new window failed: 0x${Integer.toHexString(EGL14.eglGetError())}", request)
+            return
+        }
         val w = IntArray(1)
         val h = IntArray(1)
         EGL14.eglQuerySurface(display, window, EGL14.EGL_WIDTH, w, 0)
@@ -1284,6 +1312,16 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         winW = w[0]
         winH = h[0]
         EGL14.eglSwapInterval(display, 1)
+        // A leave may have retired this owner during EGL creation. Don't
+        // publish a session or start the loop after it has been retired.
+        if (!foreground.permits(lifecycle) || gl !== owner ||
+            renderSessions.attach(request, source, window, lifecycle) == null) {
+            detachWindow()
+            return
+        }
+        legacyNoticeEpoch = 0L
+        lastProjectionNoticeEpoch = 0L
+        lastProjectionNoticeAt = 0L
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             try {
                 s.setFrameRate(requestedHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
@@ -1296,6 +1334,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         startLoop()
     }
 
+    // The main-thread holder event has already retired the old reservation.
     private fun detachWindow() {
         stopLoop()
         if (window != EGL14.EGL_NO_SURFACE) {
@@ -1312,6 +1351,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                 return
             }
             choreographer?.postFrameCallback(this)
+            val request = renderSessions.request() ?: return
             try {
                 val target = requestedHz
                 if (cadenceTarget != target || cadenceReadNs == Long.MIN_VALUE ||
@@ -1324,15 +1364,16 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                 }
                 if (cadence.shouldDraw(frameTimeNanos)) compose(frameTimeNanos)
             } catch (e: Throwable) {
-                autoOff("compose failed: ${e.javaClass.simpleName}: ${e.message}")
+                autoOff("compose failed: ${e.javaClass.simpleName}: ${e.message}", request)
             }
         }
     }
 
     private fun startLoop() {
         if (running || !foreground.visible()) return
-        loopTicket = foreground.ticket()
-        if (!foreground.permits(loopTicket)) return
+        val session = renderSessions.current() ?: return
+        loopTicket = session.lifecycle
+        if (!foreground.permits(loopTicket) || !ownsRenderSession(session)) return
         running = true
         choreographer = Choreographer.getInstance()
         choreographer?.postFrameCallback(frameCallback)
@@ -1399,12 +1440,15 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
      */
     @Volatile var debugFail: String? = null
 
-    private fun autoOff(reason: String) {
+    private fun autoOff(reason: String, request: RenderSurfaceSessions.Request) {
         if (!running && state != State.ON) return
+        if (!renderSessions.isRequest(request)) return
         val ticket = foreground.ticket()
+        val owner = gl ?: return
         stopLoop()
         main.post {
-            if (!foreground.permits(ticket) || state == State.OFF) return@post
+            if (!foreground.permits(ticket) || state == State.OFF ||
+                gl !== owner || !renderSessions.isRequest(request)) return@post
             leave(reason)
             onAutoOff?.invoke(reason)
         }
@@ -1425,8 +1469,14 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     private val f9 = FloatArray(9)
     private val ident = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
+    // GL thread: actual EGL window, buffer source, handler and lifecycle.
+    private fun ownsRenderSession(session: RenderSurfaceSessions.Session): Boolean =
+        foreground.permits(session.lifecycle) &&
+            renderSessions.matches(session, gl, ui, window, loopTicket)
+
     private fun compose(frameTimeNanos: Long) {
-        if (!foreground.permits(loopTicket)) return
+        val session = renderSessions.current() ?: return
+        if (!ownsRenderSession(session)) return
         val params = p ?: return
         if (window == EGL14.EGL_NO_SURFACE) return
         val t0 = System.nanoTime()
@@ -1434,7 +1484,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         if (lastFrameNs != 0L && frameTimeNanos - lastFrameNs > periodNs * 3 / 2) misses++
         lastFrameNs = frameTimeNanos
         if (!EGL14.eglMakeCurrent(display, window, window, context)) {
-            autoOff("eglMakeCurrent failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+            autoOff("eglMakeCurrent failed: 0x${Integer.toHexString(EGL14.eglGetError())}", session.request)
             return
         }
         // A new passthrough window from ARCore's thread.
@@ -1522,7 +1572,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val currentPose = GyroHistory.currentPose(nowNs, params.predictNs, mNow)
         if (currentPose == null) {
             if (state == State.ON && uiPoseWatchdog.expired(poseNowMs, false)) {
-                autoOff("no valid sensor pose for 3 s")
+                autoOff("no valid sensor pose for 3 s", session.request)
             }
             return
         }
@@ -1541,7 +1591,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             uiWarpDeg.add(PoseMath.angleDeg(sUi))
         }
         if (state == State.ON && uiPoseWatchdog.expired(poseNowMs, poseValid)) {
-            autoOff("no valid Flutter source pose for 3 s")
+            autoOff("no valid Flutter source pose for 3 s", session.request)
             return
         }
         if (hasCam && params.environmentMode.showsCamera) {
@@ -1610,28 +1660,32 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             }
         }
-        if (!foreground.permits(loopTicket) || GyroHistory.epoch() != currentPose.epoch) {
+        if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch) {
             endGpuTimer(q, mask)
             return
         }
         drawEyes(params, cameraVisible, uiVisible, mask && maskProgram > 0, handsOn)
         endGpuTimer(q, mask)
+        // Main can retire a session while the GPU commands are being built.
+        if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch) return
         val s0 = System.nanoTime()
         if (fail == "egl" || !EGL14.eglSwapBuffers(display, window)) {
-            autoOff("eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+            autoOff("eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}", session.request)
             return
         }
         val t1 = System.nanoTime()
         swapMs.add((t1 - s0) / 1e6)
         composeMs.add((s0 - t0) / 1e6)
         swaps++
+        if (!ownsRenderSession(session) || GyroHistory.epoch() != currentPose.epoch) return
         val retiring = params.retiringProjectionEpoch
         if (retiring > 0 && request == 0L && params.requestedProjectionEpoch == 0L &&
                 retiring != legacyNoticeEpoch) {
             legacyNoticeEpoch = retiring
             main.post {
                 val current = p
-                if (state == State.ON && current?.requestedProjectionEpoch == 0L &&
+                if (state == State.ON && renderSessions.isCurrent(session) &&
+                        foreground.permits(session.lifecycle) && current?.requestedProjectionEpoch == 0L &&
                         current.retiringProjectionEpoch == retiring) {
                     onLegacyViewportPresented?.invoke(retiring)
                 }
@@ -1651,8 +1705,9 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                 lastProjectionNoticeAt = t1
                 lastProjectionNoticeEpoch = cameraEpoch
                 main.post {
-                    if (state == State.ON && p?.requestedProjectionEpoch == cameraEpoch &&
-                            committedProjectionEpoch == cameraEpoch &&
+                    if (state == State.ON && renderSessions.isCurrent(session) &&
+                            foreground.permits(session.lifecycle) && cameraProjection === projectionOwner &&
+                            p?.requestedProjectionEpoch == cameraEpoch && committedProjectionEpoch == cameraEpoch &&
                             projectionOwner.epochOf(frameTimestamp, projection) == cameraEpoch) {
                         onProjectionPresented?.invoke(cameraEpoch, frameTimestamp)
                     }
@@ -1673,7 +1728,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val uiGap = nowMs - lastUiAt
         if (uiGap > 3000 && nowMs - startedAt > 3000) {
             if (rec == null && uiGap > 10000) {
-                autoOff("no Flutter frame on the offscreen surface for 10 s")
+                autoOff("no Flutter frame on the offscreen surface for 10 s", session.request)
                 return
             }
             if (nowMs - stallLoggedAt > 5000) {
@@ -1681,7 +1736,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             }
         }
         if (badStrip > 90) {
-            autoOff("the pose strip of Flutter's frames is unreadable (90 frames in a row)")
+            autoOff("the pose strip of Flutter's frames is unreadable (90 frames in a row)", session.request)
             return
         }
         if (statAt == 0L) statAt = nowMs
