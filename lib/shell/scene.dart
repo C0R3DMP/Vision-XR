@@ -166,11 +166,15 @@ class SceneGeometry {
     for (final isLeft in [true, false]) {
       final e = eye(isLeft), b = band(isLeft), w = warp(isLeft);
       if (!(b.left < e.axis.dx && b.right > e.axis.dx &&
-            b.top < e.axis.dy && b.bottom > e.axis.dy)) return null;
+            b.top < e.axis.dy && b.bottom > e.axis.dy)) {
+        return null;
+      }
       if (w != null &&
           (![w.k1, w.k2, w.scale, w.lensPx].every((v) => v.isFinite) ||
            w.k1 < 0 || w.k2 < 0 || w.scale <= 0 || w.lensPx <= 0 ||
-           w.axis != e.axis)) return null;
+           w.axis != e.axis)) {
+        return null;
+      }
       final p = [
         for (final q in [b.topLeft, b.topRight, b.bottomLeft, b.bottomRight])
           (w?.sourceFor(q) ?? q) - e.axis,
