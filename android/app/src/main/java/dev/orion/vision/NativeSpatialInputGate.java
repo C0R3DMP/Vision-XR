@@ -31,6 +31,8 @@ public final class NativeSpatialInputGate {
         final long renderSession, generation, cameraEpoch, revision, ordinal;
         final long captureNs, uiPoseNs, presentedNs;
         final boolean visible;
+        // R28 only models the future tagged Natural path, not Frustum.
+        final String mode = "natural";
         Proof(long renderSession, long generation, long cameraEpoch, long revision,
               long ordinal, long captureNs, long uiPoseNs, long presentedNs, boolean visible) {
             this.renderSession=renderSession; this.generation=generation;
@@ -40,7 +42,7 @@ public final class NativeSpatialInputGate {
         }
         boolean sameTag(Proof other) {
             return other!=null && renderSession==other.renderSession && generation==other.generation
-                    && cameraEpoch==other.cameraEpoch && revision==other.revision;
+                    && cameraEpoch==other.cameraEpoch && revision==other.revision && mode.equals(other.mode);
         }
         long deadline(long now) {
             if (!visible || renderSession <= 0 || generation <= 0 || generation > MAX_EPOCH
@@ -58,6 +60,7 @@ public final class NativeSpatialInputGate {
     private State state = State.LEGACY;
     private Freeze freeze;
     private Permit permit = new Permit(null, null);
+    private Permit retiredPermit;
     private Proof latest;
     private boolean webDrained, externalDrained;
     private long highestEpoch, deadlineNs, lastNowNs;
@@ -75,7 +78,7 @@ public final class NativeSpatialInputGate {
                 epoch > MAX_EPOCH || epoch < highestEpoch) return null;
         if (epoch == highestEpoch) return state == State.FROZEN ? freeze : null;
         highestEpoch = epoch;
-        permit = null; latest = null; deadlineNs = 0; webDrained = externalDrained = false;
+        permit = null; retiredPermit = null; latest = null; deadlineNs = 0; webDrained = externalDrained = false;
         freeze = new Freeze(session, epoch);
         state = State.FROZEN;
         return freeze;
@@ -135,7 +138,7 @@ public final class NativeSpatialInputGate {
         if (session==null || epoch==null || render==null || generation==null || camera==null || revision==null ||
                 session!=bridgeSession || state!=State.OPEN || freeze.epoch!=epoch ||
                 latest.renderSession!=render || latest.generation!=generation ||
-                latest.cameraEpoch!=camera || latest.revision!=revision) return null;
+                latest.cameraEpoch!=camera || latest.revision!=revision || !latest.mode.equals(t.get("mode"))) return null;
         return permits(permit,now)?permit:null;
     }
 
@@ -150,6 +153,23 @@ public final class NativeSpatialInputGate {
         return true;
     }
 
+    /** An old timer must not cancel a newer owner. The exact expired
+     * permit is retained until superseded, including if an admission call
+     * discovered expiry just before the Handler watchdog woke up. */
+    synchronized Long deadlineFor(Permit expected) {
+        return state == State.OPEN && permit == expected ? deadlineNs : null;
+    }
+    synchronized boolean expireIfOwner(Permit expected, long now) {
+        if (expected == null) return false;
+        if (state == State.RETIRED) return retiredPermit == expected;
+        if (state != State.OPEN || permit != expected) return false;
+        if (!clock(now) || now >= deadlineNs) {
+            retireTagged();
+            return true;
+        }
+        return false;
+    }
+
     private boolean clock(long now) {
         if (now <= 0 || now < lastNowNs) return false;
         lastNowNs = now;
@@ -158,13 +178,14 @@ public final class NativeSpatialInputGate {
 
     synchronized void retireTagged() {
         if (state == State.LEGACY || state == State.DISPOSED) return;
+        retiredPermit = permit != null ? permit : retiredPermit;
         state = State.RETIRED;
         permit = null; latest = null; deadlineNs = 0;
         webDrained = externalDrained = false;
     }
 
     synchronized void dispose() {
-        state = State.DISPOSED; permit = null; latest = null;
+        state = State.DISPOSED; permit = null; retiredPermit = null; latest = null;
         deadlineNs = 0; webDrained = externalDrained = false;
     }
 }

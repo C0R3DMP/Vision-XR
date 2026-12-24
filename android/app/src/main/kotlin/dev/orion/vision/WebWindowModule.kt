@@ -62,6 +62,7 @@ class WebWindowModule(
     private val main = Handler(Looper.getMainLooper())
     private val windows = HashMap<String, WebWindow>()
     private var sink: EventChannel.EventSink? = null
+    private var expiryWake: Runnable? = null
     private val microphoneGate = WebMicrophoneGate<PermissionRequest>()
     val microphoneDialogOutstanding: Boolean get() = microphoneGate.androidDialogOutstanding
 
@@ -135,6 +136,7 @@ class WebWindowModule(
             result.error("spatial_input_closed", "geometry input not admitted", null)
             return
         }
+        if (permit != null && !permit.legacy()) scheduleTaggedExpiry(permit)
         val rawContact = NativeSpatialInputGate.exactPositive(args["contactId"])
         val taggedGeneration = NativeSpatialInputGate.exactPositive(args["generation"])
         if (permit != null && !permit.legacy() &&
@@ -201,9 +203,28 @@ class WebWindowModule(
         }
     }
 
+    // Exact-owner watchdog for a future real tagged permit. Every native
+    // callback also checks elapsedRealtime; Handler uptime alone is not proof.
+    private fun scheduleTaggedExpiry(permit: NativeSpatialInputGate.Permit) {
+        expiryWake?.let { main.removeCallbacks(it) }
+        val deadline = spatialInput.deadlineFor(permit) ?: return
+        expiryWake = Runnable {
+            if (spatialInput.expireIfOwner(permit, SystemClock.elapsedRealtimeNanos())) {
+                for (w in windows.values.toList()) w.cancelSpatialInput()
+            } else if (spatialInput.deadlineFor(permit) != null) {
+                scheduleTaggedExpiry(permit)
+            }
+        }.also { wake ->
+            val remaining = (deadline - SystemClock.elapsedRealtimeNanos()).coerceAtLeast(0L)
+            main.postDelayed(wake, ((remaining + 999_999L) / 1_000_000L).coerceAtLeast(1L))
+        }
+    }
+
     /** Called on main after the shared gate has synchronously closed. */
     fun freezeSpatial(key: NativeSpatialInputGate.Freeze): Boolean {
         if (!spatialInput.isFrozen(key)) return false
+        expiryWake?.let { main.removeCallbacks(it) }
+        expiryWake = null
         var ok = true
         for (w in windows.values.toList()) {
             try {
@@ -222,6 +243,8 @@ class WebWindowModule(
 
     fun pause() {
         spatialInput.retireTagged()
+        expiryWake?.let { main.removeCallbacks(it) }
+        expiryWake = null
         if (!spatialInput.legacy()) for (w in windows.values.toList()) w.cancelSpatialInput()
         microphoneGate.pause()
         for (w in windows.values) if (!w.disposed) w.webView.onPause()
@@ -229,6 +252,8 @@ class WebWindowModule(
     }
 
     fun dispose() {
+        expiryWake?.let { main.removeCallbacks(it) }
+        expiryWake = null
         microphoneGate.stop()
         for (w in windows.values) w.dispose()
         windows.clear()
@@ -288,6 +313,8 @@ class WebWindowModule(
         private var touching = false
         private var rawPermit: NativeSpatialInputGate.Permit? = null
         private var rawContact: Long? = null
+        private var rawHighPermit: NativeSpatialInputGate.Permit? = null
+        private var rawHighWater = 0L
         private var spatialCancelUncertain = false
         private var lastX = 0f
         private var lastY = 0f
@@ -522,8 +549,15 @@ class WebWindowModule(
             if (!spatialInput.permits(permit, SystemClock.elapsedRealtimeNanos())) return false
             if (!permit.legacy()) {
                 if (contact == null || action !in setOf("down", "move", "up", "cancel")) return false
-                if (action == "down" && touching) return false
-                if (action != "down" && (!touching || rawPermit !== permit || rawContact != contact)) return false
+                if (action == "down") {
+                    if (touching) return false
+                    if (rawHighPermit !== permit) {
+                        rawHighPermit = permit
+                        rawHighWater = 0L
+                    }
+                    if (contact <= rawHighWater) return false
+                    rawHighWater = contact
+                } else if (!touching || rawPermit !== permit || rawContact != contact) return false
             }
             val x = nx * width
             val y = ny * height

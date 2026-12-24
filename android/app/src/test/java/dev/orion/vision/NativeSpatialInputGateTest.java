@@ -12,7 +12,7 @@ public class NativeSpatialInputGateTest {
     }
     static Map<String,Object> tagged(NativeSpatialInputGate g,long epoch) {
         return Map.of("spatial", Map.of("bridgeSession",g.bridgeSession,"epoch",epoch,
-                "renderSession",7L,"generation",11L,"cameraEpoch",13L,"cameraRevision",1L));
+                "renderSession",7L,"generation",11L,"cameraEpoch",13L,"cameraRevision",1L,"mode","natural"));
     }
 
     @Test public void twoChannelsCloseOneGateAndRetireLegacyWork() {
@@ -81,6 +81,24 @@ public class NativeSpatialInputGateTest {
         assertFalse(g.permits(ticket,T+550_000_001L));
         assertFalse(g.refresh(ticket,proof(3,T+551_000_000L),T+551_000_000L));
         assertFalse(g.open(key,proof(3,T+551_000_000L),T+551_000_000L));
+    }
+
+    @Test public void exactWatchdogCannotCancelNewPermitAfterSupersession() {
+        NativeSpatialInputGate g=new NativeSpatialInputGate();
+        NativeSpatialInputGate.Freeze old=g.freeze(g.bridgeSession,1);
+        g.ackWeb(old);g.ackExternal(old);
+        assertTrue(g.open(old,proof(1,T),T));
+        NativeSpatialInputGate.Permit prior=g.admit(tagged(g,1),T);
+        assertEquals(Long.valueOf(T+350_000_001L),g.deadlineFor(prior));
+        assertFalse(g.expireIfOwner(prior,T+100L));
+        // An admission discovers expiry before the watchdog wakes.
+        assertFalse(g.permits(prior,T+350_000_001L));
+        assertTrue(g.expireIfOwner(prior,T+350_000_002L));
+        NativeSpatialInputGate.Freeze next=g.freeze(g.bridgeSession,2);
+        g.ackWeb(next);g.ackExternal(next);
+        assertTrue(g.open(next,proof(2,T+400_000_000L),T+400_000_000L));
+        assertFalse(g.expireIfOwner(prior,T+500_000_000L));
+        assertNotNull(g.admit(tagged(g,2),T+500_000_000L));
     }
 
     @Test public void exactIntegralTokensAndVisibleProofRequired() {

@@ -171,14 +171,17 @@ class OrionRuntime {
     bool owns() => !_runtimeDisposed && spatialInputFence.ownsClosed(lease);
     if (!owns()) return false;
     try {
-      await drainFlutterSpatial(lease).timeout(const Duration(seconds: 3), onTimeout: () => false);
-      if (!owns()) return false;
+      // Start local cancellation, but close native admission promptly; a
+      // slow raw CANCEL must not delay closure of scheduled gestures.
+      final local = drainFlutterSpatial(lease).timeout(const Duration(seconds: 3), onTimeout: () => false);
       final session = _nativeBridgeSession ?? await NativeSpatialInputChannel.session();
       if (session == null || !owns()) return false;
       _nativeBridgeSession = session;
       final ack = await NativeSpatialInputChannel.freeze(session, lease.epoch)
           .timeout(const Duration(seconds: 3), onTimeout: () => null);
       if (ack == null || !owns()) return false;
+      await local;
+      if (!owns()) return false;
       if (!windows.resolveNativeCancel(lease) || !interaction.resolveNativeCancel(lease)) {
         return false;
       }

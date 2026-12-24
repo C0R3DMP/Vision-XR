@@ -32,9 +32,13 @@ refresh, expiry and retirement. The actual Web scheduled callbacks check
 both their gesture lease and captured native admission before dispatch.
 Activity pause/thermal suspension retires tagged admission and cancels
 Web input. The native proof policy uses minimum of fresh capture/UI pose
-and presentation watchdog; production proof transport and active expiry
-watchdog must be wired with the actual tagged EGL presenter in the next
-stage. No native tagged input is activated here.
+and presentation watchdog and accepts only a Natural-mode tag. An
+exact-owner Handler watchdog cancels raw/scheduled Web input on expiry,
+including when another method discovered expiry first. Native raw contact
+IDs cannot go backwards or be replayed within the same permit. Native
+close starts promptly alongside local cancellation; no preparation until
+both barriers complete. Production proof transport still needs the actual
+tagged EGL presenter, and no tagged external shell input is allowed. No native tagged input is activated here.
 
 This is a spatial gesture barrier, not a way to undo already-executed
 JavaScript, text/key operations, navigation or arbitrary external effects.
