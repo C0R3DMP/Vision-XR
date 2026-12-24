@@ -729,6 +729,16 @@ class WindowManagerImpl extends WindowManager {
     }
   }
 
+  /// Resolve a failed raw CANCEL only after an exact successful native
+  /// Web barrier (including all raw/scheduled contacts) is acknowledged.
+  bool resolveNativeCancel(SpatialInputLease lease) {
+    if (inputFence?.ownsClosed(lease) != true || _webCancelPending.isNotEmpty) return false;
+    _webCancelFailed = false;
+    _webTouches.clear();
+    _nativeTouches.clear();
+    return true;
+  }
+
   void _onWebEvent(Map<String, dynamic> e) {
     final id = e['id'];
     final lifetime = e['generation'];

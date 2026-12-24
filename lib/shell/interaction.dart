@@ -332,6 +332,15 @@ class WindowInteraction implements RegionPointerHandler {
     return !_cancelFailed;
   }
 
+  /// Caller must hold an exact successful native Web drain ACK. Never
+  /// clear uncertainty merely because a new local lease was allocated.
+  bool resolveNativeCancel(SpatialInputLease lease) {
+    if (inputFence?.ownsClosed(lease) != true || _pendingCancels.isNotEmpty) return false;
+    _cancelFailed = false;
+    _reset();
+    return true;
+  }
+
   void _reset() {
     _holdTimer?.cancel();
     _holdTimer = null;

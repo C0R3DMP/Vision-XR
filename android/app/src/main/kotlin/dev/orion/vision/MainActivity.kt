@@ -29,6 +29,7 @@ class MainActivity : FlutterActivity() {
     private lateinit var head: HeadSensors
     private lateinit var webWindows: WebWindowModule
     private lateinit var shizuku: ShizukuModule
+    private lateinit var nativeSpatialInput: NativeSpatialInputGate
     private lateinit var audio: AudioModule
     private lateinit var perf: PerfHints
     private lateinit var compositor: NativeCompositor
@@ -43,6 +44,7 @@ class MainActivity : FlutterActivity() {
     private fun pauseWork() {
         if (workPaused) return
         workPaused = true
+        if (::nativeSpatialInput.isInitialized) nativeSpatialInput.retireTagged()
         if (::compositor.isInitialized) compositor.onActivityPause()
         if (::camera.isInitialized) camera.onPause()
         if (::head.isInitialized) head.pause()
@@ -76,8 +78,45 @@ class MainActivity : FlutterActivity() {
 
         camera = CameraModule(this, textures, messenger)
         head = HeadSensors(this, messenger)
-        webWindows = WebWindowModule(this, textures, messenger) { permissionResult == null }
-        shizuku = ShizukuModule(this, textures, messenger)
+        val inputOwner = NativeSpatialInputGate()
+        nativeSpatialInput = inputOwner
+        val webOwner = WebWindowModule(this, textures, messenger, inputOwner) { permissionResult == null }
+        val externalOwner = ShizukuModule(this, textures, messenger, inputOwner)
+        webWindows = webOwner
+        shizuku = externalOwner
+        MethodChannel(messenger, "orion/spatial_input").setMethodCallHandler { call, result ->
+            if (nativeSpatialInput !== inputOwner) {
+                result.error("spatial_input_owner", "retired bridge session", null)
+                return@setMethodCallHandler
+            }
+            when (call.method) {
+                "session" -> result.success(mapOf("bridgeSession" to inputOwner.bridgeSession))
+                "freeze" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val bridge = NativeSpatialInputGate.exactPositive(args?.get("bridgeSession"))
+                    val epoch = NativeSpatialInputGate.exactPositive(args?.get("epoch"))
+                    val key = if (bridge != null && epoch != null) inputOwner.freeze(bridge, epoch) else null
+                    if (key == null) {
+                        result.error("spatial_input_owner", "invalid or retired freeze", null)
+                    } else {
+                        val webDrained = webOwner.freezeSpatial(key)
+                        externalOwner.drainSpatial(key) { externalDrained ->
+                            val exact = nativeSpatialInput === inputOwner && inputOwner.isFrozen(key)
+                            result.success(mapOf(
+                                "bridgeSession" to bridge, "epoch" to epoch,
+                                "phase" to if (exact && webDrained && externalDrained && inputOwner.drained(key)) "drained" else "incomplete",
+                                "webDrained" to (exact && webDrained),
+                                "externalDrained" to (exact && externalDrained),
+                            ))
+                        }
+                    }
+                }
+                // No actual tagged compositor presentation provider exists yet.
+                // Never manufacture native proof from method-call arguments.
+                "thaw" -> result.error("presentation_unavailable", "tagged presentation not wired", null)
+                else -> result.notImplemented()
+            }
+        }
         audio = AudioModule(this, messenger)
         perf = PerfHints(this, messenger)
         compositor = NativeCompositor(this, flutterEngine.renderer)
@@ -429,6 +468,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        if (::nativeSpatialInput.isInitialized) nativeSpatialInput.dispose()
         unregisterReceiver(commandReceiver)
         if (::camera.isInitialized) camera.dispose()
         if (::head.isInitialized) head.dispose()

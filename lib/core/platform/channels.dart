@@ -161,6 +161,40 @@ class HandsChannel {
       _e.receiveBroadcastStream().map((e) => (e as Map<Object?, Object?>).map((k, v) => MapEntry(k.toString(), v)));
 }
 
+typedef NativeSpatialDrainAck = ({
+  int bridgeSession,
+  int epoch,
+  bool webDrained,
+  bool externalDrained,
+});
+
+/// One control channel closes both native input participants atomically.
+/// The native renderer does not yet supply a tagged presentation receipt,
+/// so production thaw must fail closed in this revision.
+class NativeSpatialInputChannel {
+  static const _m = MethodChannel('orion/spatial_input');
+
+  static Future<int?> session() async {
+    final data = await _m.invokeMethod<Map<Object?, Object?>>('session');
+    final value = data?['bridgeSession'];
+    return value is int && value > 0 ? value : null;
+  }
+
+  static Future<NativeSpatialDrainAck?> freeze(int session, int epoch) async {
+    if (session <= 0 || epoch <= 0 || epoch > 0xFFFFFFFFFFFF) return null;
+    final data = await _m.invokeMethod<Map<Object?, Object?>>('freeze', {
+      'bridgeSession': session, 'epoch': epoch,
+    });
+    if (data == null || data['bridgeSession'] is! int || data['epoch'] is! int ||
+        data['bridgeSession'] != session || data['epoch'] != epoch ||
+        data['phase'] != 'drained' || data['webDrained'] != true ||
+        data['externalDrained'] != true) {
+      return null;
+    }
+    return (bridgeSession: session, epoch: epoch, webDrained: true, externalDrained: true);
+  }
+}
+
 class WebChannel {
   static const _m = MethodChannel('orion/web');
   static const _e = EventChannel('orion/web/events');

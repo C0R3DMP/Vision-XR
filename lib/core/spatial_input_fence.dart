@@ -83,6 +83,8 @@ final class SpatialInputFence extends ChangeNotifier {
     return _externalDrained = true;
   }
 
+  bool hasFlutterDrain(SpatialInputLease lease) => _pending(lease) && _flutterDrained;
+
   bool drained(SpatialInputLease lease) =>
       _pending(lease) && _flutterDrained && _webDrained && _externalDrained;
 
