@@ -144,6 +144,17 @@ final class GeometryTransaction {
         r.tag == tag && _beforeDeadline(nowNs) && _fresh(r, nowNs);
   }
 
+  /// Exclusive monotonic deadline for the current presentation's input.
+  /// A refresh can extend this deadline; callers must re-read on wake.
+  int? inputDeadlineNs(GeometryTag tag) {
+    final r = _receipt;
+    if (_pending != null || _committed != tag || r == null || r.tag != tag) return null;
+    final captureEnd = r.captureNs + liveNs + 1;
+    final poseEnd = r.uiPoseNs + uiLiveNs + 1;
+    final freshnessEnd = captureEnd < poseEnd ? captureEnd : poseEnd;
+    return freshnessEnd < _deadlineNs ? freshnessEnd : _deadlineNs;
+  }
+
   bool expire(int nowNs) {
     if (!_clock(nowNs) || _deadlineNs == 0 || nowNs < _deadlineNs) {
       return false;

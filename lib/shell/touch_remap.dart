@@ -7,9 +7,10 @@ import 'package:flutter/widgets.dart';
 /// left half reach the left eye directly. Synthesised events (device ids
 /// from 9000) pass through untouched.
 class TouchRemap extends StatefulWidget {
-  const TouchRemap({super.key, required this.eyeWidth, required this.child});
+  const TouchRemap({super.key, required this.eyeWidth, required this.child, this.dispatch});
   final double eyeWidth;
   final Widget child;
+  final void Function(PointerEvent)? dispatch;
 
   @override
   State<TouchRemap> createState() => _TouchRemapState();
@@ -58,7 +59,7 @@ class _TouchRemapState extends State<TouchRemap> {
       default:
         return;
     }
-    GestureBinding.instance.handlePointerEvent(out);
+    (widget.dispatch ?? GestureBinding.instance.handlePointerEvent)(out);
   }
 
   @override

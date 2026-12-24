@@ -4,8 +4,10 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 
 import '../core/input.dart';
+import '../core/spatial_input_fence.dart';
 import '../core/window_manager.dart';
 import 'scene.dart';
+import 'spatial_pointer_dispatch.dart';
 import 'ray_caster.dart';
 import 'lens_eye.dart';
 import '../app/perf_sweep.dart' show PerfOverrides;
@@ -14,9 +16,27 @@ import '../app/perf_sweep.dart' show PerfOverrides;
 /// Listener would make a left-eye click reach its target twice.
 class OrionBinding extends WidgetsFlutterBinding {
   static MouseInputRouter? mouseRouter;
+  static SpatialPointerDispatch? spatialDispatch;
+
+  // The future full geometry coordinator must also drain hands, window
+  // interactions and native channels before acknowledging Flutter drain.
+  static Future<bool> drainPhysicalPointers(SpatialInputLease lease) async {
+    final ledger = spatialDispatch;
+    if (ledger == null) return false;
+    final mouse = mouseRouter;
+    final done = await ledger.drain(lease, cancelMouse: () {
+      if (identical(mouseRouter, mouse)) mouse?.cancel();
+    });
+    return done && identical(spatialDispatch, ledger);
+  }
 
   @override
   void handlePointerEvent(PointerEvent event) {
+    final ledger = spatialDispatch;
+    if (ledger != null) {
+      ledger.route(event, super.handlePointerEvent, mouse: mouseRouter?.route);
+      return;
+    }
     if (mouseRouter?.route(event, super.handlePointerEvent) == true) return;
     super.handlePointerEvent(event);
   }
@@ -222,12 +242,13 @@ class MouseInputRouter {
 /// changes and app backgrounding cancel the old contact before resuming.
 class MouseInputScope extends StatefulWidget {
   const MouseInputScope({super.key, required this.hub, required this.registry,
-    required this.scene, required this.nativeLayout, required this.child});
+    required this.scene, required this.nativeLayout, required this.child, this.inputFence});
   final InputHub hub;
   final RegionRegistry registry;
   final SceneGeometry Function() scene;
   final bool nativeLayout;
   final Widget Function(MouseInputRouter router) child;
+  final SpatialInputFence? inputFence;
 
   @override
   State<MouseInputScope> createState() => _MouseInputScopeState();
@@ -235,25 +256,79 @@ class MouseInputScope extends StatefulWidget {
 
 class _MouseInputScopeState extends State<MouseInputScope> with WidgetsBindingObserver {
   late final MouseInputRouter router;
+  SpatialPointerDispatch? _ledger;
+
+  void _onFence() {
+    final fence = widget.inputFence;
+    if (fence == null || !fence.closed) return;
+    final lease = fence.lease;
+    // Closing is synchronous, but dispatching CANCEL inside an existing
+    // GestureBinding hit test can re-enter widgets that are still handling
+    // the old event. The coordinator waits for an explicit drain.
+    final ledger = _ledger;
+    if (ledger != null) {
+      unawaited(ledger.drain(lease, cancelMouse: () {
+        if (mounted && identical(_ledger, ledger)) router.cancel();
+      }));
+      // This only drains the binding/physical mouse. Hand/window/bridge
+      // drains will be acknowledged by their complete coordinator later.
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     router = MouseInputRouter(hub: widget.hub, registry: widget.registry,
       scene: () => widget.scene(), nativeLayout: () => widget.nativeLayout);
     OrionBinding.mouseRouter = router;
+    final fence = widget.inputFence;
+    if (fence != null) {
+      _ledger = SpatialPointerDispatch(fence);
+      OrionBinding.spatialDispatch = _ledger;
+      fence.addListener(_onFence);
+      if (fence.closed) _onFence();
+    }
     WidgetsBinding.instance.addObserver(this);
   }
 
   @override
+  void didUpdateWidget(covariant MouseInputScope oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget.inputFence, widget.inputFence)) return;
+    oldWidget.inputFence?.removeListener(_onFence);
+    oldWidget.inputFence?.invalidateTagged();
+    final previous = _ledger;
+    if (identical(OrionBinding.spatialDispatch, previous)) OrionBinding.spatialDispatch = null;
+    if (previous != null) {
+      scheduleMicrotask(() {
+        if (mounted) router.cancel();
+        if (!previous.fence.legacy) previous.cancelAll();
+      });
+    }
+    final fence = widget.inputFence;
+    _ledger = fence == null ? null : SpatialPointerDispatch(fence);
+    OrionBinding.spatialDispatch = _ledger;
+    fence?.addListener(_onFence);
+    if (fence?.closed == true) _onFence();
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) router.cancel();
+    if (state != AppLifecycleState.resumed) {
+      widget.inputFence?.invalidateTagged();
+      router.cancel();
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     if (identical(OrionBinding.mouseRouter, router)) OrionBinding.mouseRouter = null;
+    widget.inputFence?.removeListener(_onFence);
+    final ledger = _ledger;
+    if (identical(OrionBinding.spatialDispatch, ledger)) OrionBinding.spatialDispatch = null;
     router.dispose();
+    if (ledger != null && !ledger.fence.legacy) scheduleMicrotask(() => ledger.cancelAll());
     super.dispose();
   }
 
