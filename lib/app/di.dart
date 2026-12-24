@@ -11,6 +11,8 @@ import 'package:vector_math/vector_math_64.dart' show Vector3;
 import '../core/apps.dart';
 import '../core/camera_geometry.dart';
 import '../core/hand_geometry.dart';
+import '../core/geometry_transaction.dart';
+import '../core/spatial_input_fence.dart';
 import '../core/hand_tracker.dart';
 import '../core/hand_replay.dart';
 import '../core/viewport_calibration.dart' show ViewportCalibration, CameraStamp;
@@ -56,6 +58,16 @@ class OrionRuntime {
   }
 
   final InputHub hub = InputHub();
+  final GeometryTransaction geometryTransaction = GeometryTransaction();
+  GeometryTag? presentedInputSceneTag;
+  late final SpatialInputFence spatialInputFence = SpatialInputFence(
+    transaction: geometryTransaction,
+    nowNs: () {
+      final us = HandClock.instance.nowNativeUs();
+      return us == null ? null : us * 1000;
+    },
+    sceneTag: () => presentedInputSceneTag,
+  );
   late final ShellSettings settings;
 
   /// The headset fit (viewer.json): the lens profile, the lens pass, the
@@ -1102,6 +1114,8 @@ class OrionRuntime {
   }
 
   void dispose() {
+    spatialInputFence.invalidateTagged();
+    spatialInputFence.dispose();
     _runtimeDisposed = true;
     _arRetryTimer?.cancel();
     unawaited(_spatialSub?.cancel());
