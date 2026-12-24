@@ -480,8 +480,7 @@ class WebWindowModule(
             if (disposed || !::webView.isInitialized) return
             lastX = x
             lastY = y
-            val ev = MotionEvent.obtain(downTime, time, action, x, y, 0)
-            ev.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            val ev = WebFingerTouch.event(downTime, time, action, x, y)
             try {
                 webView.dispatchTouchEvent(ev)
             } finally {

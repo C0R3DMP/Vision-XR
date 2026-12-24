@@ -454,6 +454,12 @@ class NativeCompositorClient extends ChangeNotifier {
       'environmentMode': ShellSettings.normalizeEnvironmentMode(environmentMode),
       if (nativeCamera && requestedProjectionEpoch > 0)
         'projectionEpoch': requestedProjectionEpoch.toString(),
+      // Only the actual calibrated scene built after the native presentation
+      // receipt may acknowledge the requested epoch. A mere offer cannot.
+      if (nativeCamera && scene.stereo && requestedProjectionEpoch > 0 &&
+          retiringProjectionEpoch == 0 &&
+          scene.cameraCalibration?.epoch == requestedProjectionEpoch)
+        'acceptedProjectionEpoch': requestedProjectionEpoch.toString(),
       if (retiringProjectionEpoch > 0)
         'retiringProjectionEpoch': retiringProjectionEpoch.toString(),
       'flipCam': flipCam,

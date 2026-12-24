@@ -218,6 +218,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val requestedProjectionEpoch: Long = 0L,
         val retiringProjectionEpoch: Long = 0L,
         val environmentMode: EnvironmentMode = EnvironmentMode.CAMERA,
+        val acceptedProjectionEpoch: Long = 0L,
     )
 
     /** Flutter's surface height in logical px (the shaders' uUiSize.y): two eye rows and the strip. */
@@ -261,6 +262,8 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     private var badStripTotal = 0L
     private var camClockFallbacks = 0L
     private var uiPoseNs = 0L
+    private val uiSourcePose = UiSourcePose()
+    private val uiPoseWatchdog = UiPoseWatchdog()
     private var uiSeq = -1L
     private var lastUiAt = 0L
     private var startedAt = 0L
@@ -1361,6 +1364,9 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             environmentTex = 0
             loadedEnvironment = null
             uiSeq = -1L
+            uiPoseNs = 0L
+            uiSourcePose.clear()
+            uiPoseWatchdog.reset()
             recProgram = 0
             recLocProg = 0
             recConfig = null
@@ -1459,13 +1465,16 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val arrivalNow = SystemClock.elapsedRealtimeNanos()
         val request = if (debugCam == null) params.requestedProjectionEpoch else 0L
         val handFrame = handProjection?.latest()
-        committedProjectionEpoch = if (
-            request > 0L && capturedProjection != null &&
-            owner?.epochOf(camNs, capturedProjection) == request &&
-            arrivalNow - camNs in 0L..350_000_000L &&
-            handFrame != null && handFrame.lens?.epoch == request &&
-            arrivalNow - handFrame.captureNs in 0L..350_000_000L
-        ) request else 0L
+        val cameraEpoch = if (capturedProjection != null) owner?.epochOf(camNs, capturedProjection) ?: 0L else 0L
+        val handEpoch = handFrame?.lens?.epoch ?: 0L
+        val handNs = handFrame?.captureNs ?: 0L
+        committedProjectionEpoch = ProjectionFreshness.committed(
+            request, params.acceptedProjectionEpoch, params.retiringProjectionEpoch,
+            cameraEpoch, camNs, handEpoch, handNs, arrivalNow,
+        )
+        // A slow/stalled model must not remove fresh same-epoch camera color.
+        // Its own occlusion contacts remain gated on a fresh matching sample.
+        val maskFrame = if (request == 0L || ProjectionFreshness.matchingHand(request, handEpoch, handNs, arrivalNow)) handFrame else null
         frameProjection = when {
             committedProjectionEpoch > 0L -> capturedProjection
             request > 0L -> null
@@ -1481,6 +1490,10 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         // requested source is changing. Windows and touch layout still render.
         if (request > 0L && committedProjectionEpoch == 0L) hasCam = false
         latchMs.add((System.nanoTime() - l0) / 1e6)
+        val displayRotation = activity.orionDisplay?.rotation ?: Surface.ROTATION_90
+        // With each new texture, retire the preceding texture's pose even if
+        // its replacement strip cannot be decoded. Never reuse a mismatched pose.
+        if (newUi) uiPoseNs = 0L
         if (newUi && fail == "strip") {
             uiSeq = -1L
             badStrip++
@@ -1490,26 +1503,36 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
             readStrip(params)
             readMs.add((System.nanoTime() - r0) / 1e6)
         }
+        if (newUi) uiSourcePose.capture(uiPoseNs, displayRotation, params.rollSign)
         // Rotations: now (the newest sample, or predicted to the display),
         // when Flutter drew, when the camera captured.
         val newest = GyroHistory.newestNs()
-        if (newest == 0L) return
+        val poseNowMs = SystemClock.elapsedRealtime()
+        if (newest == 0L) {
+            if (state == State.ON && uiPoseWatchdog.expired(poseNowMs, false)) {
+                autoOff("no valid sensor pose for 3 s")
+            }
+            return
+        }
         val nowNs = SystemClock.elapsedRealtimeNanos()
         val predict = params.predictNs
         GyroHistory.matrixAt(if (predict > 0) nowNs + predict else newest, mNow, if (predict > 0) (nowNs + predict - newest).coerceAtLeast(0) else 0)
-        val displayRotation = activity.orionDisplay?.rotation ?: Surface.ROTATION_90
         PoseMath.headFromSensor(mNow, displayRotation, params.rollSign, hNow)
         // The photon's age: the sample against the frame's expected time on
         // screen (two periods after this vsync).
         mtpMs.add(((frameTimeNanos + realtimeOffset + 2 * periodNs) - newest) / 1e6)
-        if (uiPoseNs != 0L) {
-            GyroHistory.matrixAt(uiPoseNs, mT)
-            PoseMath.headFromSensor(mT, displayRotation, params.rollSign, hT)
-            PoseMath.source(hT, hNow, sUi)
+        // Source rotation belongs to the latched Flutter texture, not to
+        // whichever sample happens to be oldest in the moving sensor ring.
+        // An unknown source has zero world rays; the head-locked row remains
+        // independently sampled by the eye shader.
+        val poseValid = uiSourcePose.warp(hNow, displayRotation, params.rollSign, sUi)
+        if (poseValid) {
             uiWarpMs.add((newest - uiPoseNs) / 1e6)
             uiWarpDeg.add(PoseMath.angleDeg(sUi))
-        } else {
-            System.arraycopy(ident, 0, sUi, 0, 9)
+        }
+        if (state == State.ON && uiPoseWatchdog.expired(poseNowMs, poseValid)) {
+            autoOff("no valid Flutter source pose for 3 s")
+            return
         }
         if (hasCam && params.environmentMode.showsCamera) {
             var capture = camNs
@@ -1535,7 +1558,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         var overlayNow = false
         try {
             if (cameraVisible) {
-                handsOn = prepareHands(params, hasCam, newCam, displayRotation, nowNs, handFrame)
+                handsOn = prepareHands(params, hasCam, newCam, displayRotation, nowNs, maskFrame)
                 // In camera mode the native mask also draws the pointer.
                 overlayNow = maskProgram > 0 && hands.tun.enabled && prepareOverlay(params, displayRotation, newest)
             } else {
