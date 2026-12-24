@@ -1,0 +1,7 @@
+# R19 isolated pose-lifecycle follow-up
+Based on the tested R18 production code; the hosted CI parent adds build-only scripts. R18 remains a separate signed candidate.
+* Registration-scoped ownership invalidates the native ring on pause, cancellation, replacement and disposal. A callback from a retired owner cannot refill or clear the new owner's history. Reset motion RMS on the callback thread at owner transition.
+* A live pose is sampled atomically with its history epoch. Reject missing, stale (>200 ms), future or non-finite poses. Preserve the existing 60 ms optional prediction setting, with total extrapolation limited to 100 ms and no prediction if the sample is older than 50 ms or the sample pair spans >50 ms. The existing 3 s watchdog handles prolonged absence.
+* Read overlay, pinch rings and world hints as one message. Reject overlay outside the 500 ms freshness limit or unsampled timestamp (only ±500 ns quantization tolerance). Do not mix old hints with new overlay. Avoid drawing a frame if sensor ownership changed during composition.
+* No layout/UI, camera coverage, target refresh-rate or thermal policy change. No claim of field validation or that the reported blackouts are resolved.
+* Four added production-API JUnit regression cases pass alongside four existing source-pose/watchdog cases under Kotlin 2.3.20. Full Android/Flutter verification and phone/headset checks remain required.

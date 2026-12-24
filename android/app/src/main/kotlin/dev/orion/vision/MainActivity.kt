@@ -122,8 +122,8 @@ class MainActivity : FlutterActivity() {
                             ((a["poseUs"] as? Number)?.toLong() ?: 0L) * 1000,
                             floats(a["cursors"]),
                             floats(a["rings"]),
+                            floats(a["hints"]),
                         )
-                        compositor.hands.worldHints = floats(a["hints"])
                         result.success(null)
                     }
                     "debugCamera" -> result.success(compositor.debugCamera(call.argument<String>("path")))

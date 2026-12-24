@@ -191,7 +191,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
      * or 2 dot, the press flash 0..1 or -1), and per hand the pinch ring
      * (pointer u, v, radius px, pinching 0 or 1).
      */
-    class Overlay(val poseNs: Long, val cursors: FloatArray, val rings: FloatArray)
+    class Overlay(val poseNs: Long, val cursors: FloatArray, val rings: FloatArray, val worldHints: FloatArray)
 
     @Volatile var overlay: Overlay? = null
 
@@ -1506,17 +1506,16 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         if (newUi) uiSourcePose.capture(uiPoseNs, displayRotation, params.rollSign)
         // Rotations: now (the newest sample, or predicted to the display),
         // when Flutter drew, when the camera captured.
-        val newest = GyroHistory.newestNs()
+        val nowNs = SystemClock.elapsedRealtimeNanos()
         val poseNowMs = SystemClock.elapsedRealtime()
-        if (newest == 0L) {
+        val currentPose = GyroHistory.currentPose(nowNs, params.predictNs, mNow)
+        if (currentPose == null) {
             if (state == State.ON && uiPoseWatchdog.expired(poseNowMs, false)) {
                 autoOff("no valid sensor pose for 3 s")
             }
             return
         }
-        val nowNs = SystemClock.elapsedRealtimeNanos()
-        val predict = params.predictNs
-        GyroHistory.matrixAt(if (predict > 0) nowNs + predict else newest, mNow, if (predict > 0) (nowNs + predict - newest).coerceAtLeast(0) else 0)
+        val newest = currentPose.timestampNs
         PoseMath.headFromSensor(mNow, displayRotation, params.rollSign, hNow)
         // The photon's age: the sample against the frame's expected time on
         // screen (two periods after this vsync).
@@ -1541,7 +1540,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                 camClockFallbacks++
             }
             camCaptureNs = capture
-            GyroHistory.matrixAt(capture, mT)
+            if (!GyroHistory.matrixAt(capture, mT) || GyroHistory.epoch() != currentPose.epoch) return
             PoseMath.headFromSensor(mT, displayRotation, params.rollSign, hT)
             PoseMath.source(hT, hNow, sCam)
             camWarpMs.add((newest - capture) / 1e6)
@@ -1558,9 +1557,18 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         var overlayNow = false
         try {
             if (cameraVisible) {
-                handsOn = prepareHands(params, hasCam, newCam, displayRotation, nowNs, maskFrame)
+                // The overlay and world hints come from the same immutable Dart
+                // message. Expire both together before updating occlusion.
+                val freshOverlay = overlay?.takeIf {
+                    GyroHistory.overlayPose(it.poseNs, nowNs, mT) == currentPose.epoch
+                }
+                if (freshOverlay != null) {
+                    PoseMath.headFromSensor(mT, displayRotation, params.rollSign, hT)
+                    PoseMath.source(hT, hNow, sOv)
+                }
+                handsOn = prepareHands(params, hasCam, newCam, displayRotation, nowNs, maskFrame, freshOverlay?.worldHints ?: emptyWorldHints)
                 // In camera mode the native mask also draws the pointer.
-                overlayNow = maskProgram > 0 && hands.tun.enabled && prepareOverlay(params, displayRotation, newest)
+                overlayNow = maskProgram > 0 && hands.tun.enabled && prepareOverlay(params, freshOverlay)
             } else {
                 // In VR Dart draws its pointer/skeleton normally; it omits
                 // only the camera-based hand occluder.
@@ -1591,7 +1599,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             }
         }
-        if (!foreground.permits(loopTicket)) {
+        if (!foreground.permits(loopTicket) || GyroHistory.epoch() != currentPose.epoch) {
             endGpuTimer(q, mask)
             return
         }
@@ -2078,8 +2086,9 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     }
 
     /** Moves the hands to the shown camera frame and fills the mask's uniforms; true when a hand is drawn. */
+    private val emptyWorldHints = FloatArray(0)
     private fun prepareHands(params: Params, hasCam: Boolean, newCam: Boolean, displayRotation: Int, nowNs: Long,
-        frameSnapshot: HandFeed.Frame?): Boolean {
+        frameSnapshot: HandFeed.Frame?, worldHints: FloatArray): Boolean {
         val t = hands.tun
         if (!t.enabled) {
             maskState = "off"
@@ -2104,7 +2113,7 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
         val c0 = System.nanoTime()
         // The read-back is taken only once its fence has passed (never waited on).
         if (framesSinceSample >= 2 && hands.collectSamples()) colourMs.add((System.nanoTime() - c0) / 1e6)
-        hands.prepare(camCaptureNs, map, displayRotation, params.rollSign, nowNs, committedProjectionEpoch, frameSnapshot)
+        hands.prepare(camCaptureNs, map, displayRotation, params.rollSign, nowNs, committedProjectionEpoch, frameSnapshot, worldHints)
         maskState = "on"
         // The mask is redrawn only when its inputs changed: a new camera frame
         // (the hands are carried to it), a new hand frame or other hands, or
@@ -2136,42 +2145,36 @@ class NativeCompositor(private val activity: Activity, private val renderer: Flu
     }
 
     /** The pointer and pinch ring for each eye, in eye px at the newest rotation; true when there is any. */
-    private fun prepareOverlay(params: Params, displayRotation: Int, newest: Long): Boolean {
-        val ov = overlay
+    private fun prepareOverlay(params: Params, ov: Overlay?): Boolean {
         curEye.fill(0f)
         ringEye.fill(0f)
         ringUv.fill(-1f)
         overlayOn = false
         ovBox.fill(0f)
-        if (ov == null) return false
+        if (ov == null || params.eyes.isEmpty()) return false
         // How far a cursor's drawing reaches from its centre: the press flash
         // ring at its widest (30 units and its width) and the shade.
         val unit = (params.eyes[0].focal * Math.tan(Math.toRadians(0.12))).toFloat()
         val curReach = 31f * unit + 6f
         // Hit cursors: drawn by Dart at its frame's pose, turned to now like the world layer.
-        if (ov != null && ov.poseNs > 0 && newest - ov.poseNs < 500_000_000L) {
-            GyroHistory.matrixAt(ov.poseNs, mT)
-            PoseMath.headFromSensor(mT, displayRotation, params.rollSign, hT)
-            PoseMath.source(hT, hNow, sOv)
-            for (eye in 0 until minOf(2, params.eyes.size)) {
-                val e = params.eyes[eye]
-                for (k in 0 until 2) {
-                    val o = (eye * 2 + k) * 4
-                    if (o + 3 >= ov.cursors.size || ov.cursors[o + 2] <= 0f) continue
-                    val px = turnBack(sOv, e, ov.cursors[o], ov.cursors[o + 1]) ?: continue
-                    curEye[o] = px[0]
-                    curEye[o + 1] = px[1]
-                    curEye[o + 2] = ov.cursors[o + 2]
-                    curEye[o + 3] = ov.cursors[o + 3]
-                    growOvBox(eye, px[0], px[1], curReach)
-                    overlayOn = true
-                }
+        for (eye in 0 until minOf(2, params.eyes.size)) {
+            val e = params.eyes[eye]
+            for (k in 0 until 2) {
+                val o = (eye * 2 + k) * 4
+                if (o + 3 >= ov.cursors.size || ov.cursors[o + 2] <= 0f) continue
+                val px = turnBack(sOv, e, ov.cursors[o], ov.cursors[o + 1]) ?: continue
+                curEye[o] = px[0]
+                curEye[o + 1] = px[1]
+                curEye[o + 2] = ov.cursors[o + 2]
+                curEye[o + 3] = ov.cursors[o + 3]
+                growOvBox(eye, px[0], px[1], curReach)
+                overlayOn = true
             }
         }
         // Pinch rings: Dart's, each at the nearest native hand's own pinch
         // point in the shown camera frame (where its mask is), else at
         // Dart's own point.
-        val rings = ov?.rings ?: FloatArray(0)
+        val rings = ov.rings
         val e0 = params.eyes[0]
         val aspect = e0.camRect[2] / e0.camRect[3]
         for (h in 0 until minOf(2, rings.size / 4)) {

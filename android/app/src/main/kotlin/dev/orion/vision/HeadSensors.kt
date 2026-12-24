@@ -37,6 +37,9 @@ class HeadSensors(context: Context, messenger: BinaryMessenger) : SensorEventLis
     @Volatile private var listening = false
     @Volatile private var registrationTicket = 0L
     @Volatile private var registrationStartedNs = 0L
+    @Volatile private var registrationOwner: Any? = null
+    // Sensor callback thread only; reset motion windows when ownership changes.
+    private var callbackOwner: Any? = null
     private val matrix = FloatArray(9)
     private var lastSentNs = 0L
 
@@ -73,7 +76,14 @@ class HeadSensors(context: Context, messenger: BinaryMessenger) : SensorEventLis
         registrationStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
         // Keep the native pose rate high. The foreground gate stops the
         // physical sensors entirely when the Activity is hidden or too hot.
+        val owner = Any()
+        registrationOwner = owner
+        GyroHistory.beginRegistration(owner)
         listening = manager.registerListener(this, sensor, 5000, 0, handler)
+        if (!listening) {
+            registrationOwner = null
+            GyroHistory.endRegistration(owner)
+        }
         if (listening) {
             linear?.let { manager.registerListener(this, it, 10000, 0, handler) }
             gyro?.let { manager.registerListener(this, it, 10000, 0, handler) }
@@ -81,9 +91,12 @@ class HeadSensors(context: Context, messenger: BinaryMessenger) : SensorEventLis
     }
 
     private fun stopListening() {
-        if (!listening) return
+        val wasListening = listening
         listening = false
-        manager.unregisterListener(this)
+        val owner = registrationOwner
+        registrationOwner = null
+        if (owner != null) GyroHistory.endRegistration(owner)
+        if (wasListening) manager.unregisterListener(this)
     }
 
     fun dispose() {
@@ -97,8 +110,15 @@ class HeadSensors(context: Context, messenger: BinaryMessenger) : SensorEventLis
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        val owner = registrationOwner ?: return
         val ticket = registrationTicket
         if (!listening || !gate.permits(ticket) || event.timestamp < registrationStartedNs) return
+        if (callbackOwner !== owner) {
+            callbackOwner = owner
+            accRms.clear()
+            gyroRms.clear()
+            lastSentNs = 0L
+        }
         when (event.sensor.type) {
             Sensor.TYPE_LINEAR_ACCELERATION -> {
                 accRms.add(event.timestamp, event.values)
@@ -110,7 +130,7 @@ class HeadSensors(context: Context, messenger: BinaryMessenger) : SensorEventLis
             }
         }
         // Every sample for the native compositor's late warp (GyroHistory).
-        GyroHistory.add(event.timestamp, event.values)
+        if (!GyroHistory.addOwned(owner, event.timestamp, event.values)) return
         // Dart draws at the display rate; 120 Hz of samples is plenty and
         // keeps the channel quiet.
         if (event.timestamp - lastSentNs < 8_000_000L) return
@@ -123,7 +143,7 @@ class HeadSensors(context: Context, messenger: BinaryMessenger) : SensorEventLis
             mapOf("m" to m, "t" to event.timestamp)
         }
         main.post {
-            if (listening && gate.permits(ticket)) sink?.success(payload)
+            if (listening && registrationOwner === owner && gate.permits(ticket)) sink?.success(payload)
         }
     }
 
@@ -160,6 +180,8 @@ class RmsWindow(private val spanNs: Long) {
 
     /** Samples within the span of [nowNs] (a sensor that stopped is not ready). */
     fun ready(nowNs: Long): Boolean = size >= 5 && nowNs - times[(head + size - 1) % times.size] < spanNs
+
+    fun clear() { head = 0; size = 0; sum = 0.0 }
 
     fun rms(): Double = if (size == 0) 0.0 else kotlin.math.sqrt(kotlin.math.max(0.0, sum) / size)
 }

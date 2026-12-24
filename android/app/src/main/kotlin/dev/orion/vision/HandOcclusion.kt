@@ -271,9 +271,6 @@ class HandOcclusion {
 
     @Volatile var tun = Tun()
 
-    /** Per hand from Dart: palm centre (u, v) and how much it covers the world layer (1 nearer than the window). */
-    @Volatile var worldHints: FloatArray = FloatArray(0)
-
     private class Track(var id: Int) {
         val dirs = FloatArray(63) // world directions of the 21 points at the hand frame's capture
         var captureNs = 0L
@@ -344,7 +341,7 @@ class HandOcclusion {
      */
     private var lastViewportEpoch = 0L
     fun prepare(camNs: Long, map: Map, displayRotation: Int, rollSign: Double, nowNs: Long,
-        viewportEpoch: Long = 0L, frameSnapshot: HandFeed.Frame? = null) {
+        viewportEpoch: Long = 0L, frameSnapshot: HandFeed.Frame? = null, worldHints: FloatArray = FloatArray(0)) {
         val t = tun
         val dt = if (lastFrameNs == 0L) 0f else ((nowNs - lastFrameNs) / 1e6f).coerceIn(0f, 100f)
         lastFrameNs = nowNs
@@ -390,6 +387,7 @@ class HandOcclusion {
         // Where each hand is at the camera frame's capture.
         val haveC = headAt(camNs, displayRotation, rollSign, hC)
         val aspect = map.textureAspect
+        // Per hand from the same accepted Dart overlay: palm (u,v) and world coverage.
         val hints = worldHints
         active = 0
         coverage = 0f
