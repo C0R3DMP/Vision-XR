@@ -40,9 +40,10 @@ void main() {
   testWidgets('real GestureDetector held contact cancels, old up dropped, fresh tap works', (tester) async {
     final g = Gate();
     addTearDown(g.fence.dispose);
-    int taps = 0, cancels = 0;
+    int taps = 0, cancels = 0, downs = 0;
     await tester.pumpWidget(MaterialApp(home: Center(child: GestureDetector(
-      onTap: () => taps++, onTapCancel: () => cancels++,
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (_) => downs++, onTap: () => taps++, onTapCancel: () => cancels++,
       child: const SizedBox(width: 200, height: 200),
     ))));
     final send = GestureBinding.instance.handlePointerEvent;
@@ -50,6 +51,8 @@ void main() {
     g.dispatch.route(const PointerDownEvent(pointer: 123, device: 9, position: pos), send);
     expect(g.dispatch.activeContacts, 1);
     await tester.pump(const Duration(milliseconds: 150));
+    // Verify the initial test target was actually hit before cancelling it.
+    expect(downs, 1);
     final lease = g.fence.beginFreeze()!;
     g.dispatch.cancelAll();
     expect(g.dispatch.activeContacts, 0);
