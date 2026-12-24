@@ -29,7 +29,7 @@ class MainActivity : FlutterActivity() {
     private lateinit var head: HeadSensors
     private lateinit var webWindows: WebWindowModule
     private lateinit var shizuku: ShizukuModule
-    private lateinit var nativeSpatialInput: NativeSpatialInputGate
+    @Volatile private lateinit var nativeSpatialInput: NativeSpatialInputGate
     private lateinit var audio: AudioModule
     private lateinit var perf: PerfHints
     private lateinit var compositor: NativeCompositor
@@ -135,6 +135,9 @@ class MainActivity : FlutterActivity() {
                 "captureNs" to stamp.captureNs.toString(),
             ))
         }
+        compositor.onTaggedNaturalPresented = { receipt ->
+            compositorChannel.invokeMethod("taggedNaturalPresented", receipt)
+        }
         compositor.onAutoOff = { reason -> compositorChannel.invokeMethod("autoOff", mapOf("reason" to reason)) }
         compositorChannel.setMethodCallHandler { call, result ->
             try {
@@ -144,6 +147,33 @@ class MainActivity : FlutterActivity() {
                     "update" -> {
                         compositor.update(compositorParams(call.arguments as Map<*, *>))
                         result.success(null)
+                    }
+                    // Deliberately no Dart activation yet: proof requires a
+                    // real GL owner and an exact already-drained native fence.
+                    "taggedNaturalOwner" -> compositor.taggedNaturalOwner { result.success(it) }
+                    "prepareTaggedNatural" -> {
+                        val a = call.arguments as? Map<*, *>
+                        val bridge = NativeSpatialInputGate.exactPositive(a?.get("bridgeSession"))
+                        val inputEpoch = NativeSpatialInputGate.exactPositive(a?.get("inputEpoch"))
+                        val session = NativeSpatialInputGate.exactPositive(a?.get("session"))
+                        val generation = NativeSpatialInputGate.exactPositive(a?.get("generation"))
+                        val cameraEpoch = NativeSpatialInputGate.exactPositive(a?.get("cameraEpoch"))
+                        val revision = NativeSpatialInputGate.exactPositive(a?.get("cameraRevision"))
+                        val key = if (bridge != null && inputEpoch != null) inputOwner.drainedExact(bridge,inputEpoch) else null
+                        if (nativeSpatialInput !== inputOwner || key == null || session == null ||
+                            generation == null || cameraEpoch == null || revision == null || a?.get("mode") != "natural") {
+                            result.error("geometry_prepare", "invalid owner or drain", null)
+                        } else {
+                            compositor.prepareTaggedNatural(session,generation,cameraEpoch,revision,key,
+                                { nativeSpatialInput === inputOwner && inputOwner.drained(key) }) { ok ->
+                                result.success(mapOf(
+                                    "phase" to if (ok) "prepared" else "rejected",
+                                    "bridgeSession" to key.session, "inputEpoch" to key.epoch,
+                                    "session" to session, "generation" to generation,
+                                    "cameraEpoch" to cameraEpoch, "cameraRevision" to revision, "mode" to "natural",
+                                ))
+                            }
+                        }
                     }
                     "leave" -> {
                         compositor.leave(call.argument<String>("reason") ?: "asked")
@@ -331,6 +361,7 @@ class MainActivity : FlutterActivity() {
             recordStrip = a["recordStrip"] != false,
             requestedProjectionEpoch = (a["projectionEpoch"] as? String)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
             acceptedProjectionEpoch = (a["acceptedProjectionEpoch"] as? String)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+            acceptedProjectionRevision = (a["acceptedProjectionRevision"] as? String)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
             retiringProjectionEpoch = (a["retiringProjectionEpoch"] as? String)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
             environmentMode = EnvironmentMode.parse(a["environmentMode"]),
         )

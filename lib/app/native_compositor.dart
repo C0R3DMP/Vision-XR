@@ -466,6 +466,10 @@ class NativeCompositorClient extends ChangeNotifier {
           retiringProjectionEpoch == 0 &&
           scene.cameraCalibration?.epoch == requestedProjectionEpoch)
         'acceptedProjectionEpoch': requestedProjectionEpoch.toString(),
+      if (nativeCamera && scene.stereo && requestedProjectionEpoch > 0 &&
+          retiringProjectionEpoch == 0 &&
+          scene.cameraCalibration?.epoch == requestedProjectionEpoch)
+        'acceptedProjectionRevision': scene.cameraCalibration!.revision.toString(),
       if (retiringProjectionEpoch > 0)
         'retiringProjectionEpoch': retiringProjectionEpoch.toString(),
       'flipCam': flipCam,
